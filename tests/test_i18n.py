@@ -145,5 +145,8 @@ def test_every_import_status_and_reason_the_server_can_send_is_translated() -> N
             assert f"import_{status}" in locale.strings, (code, status)
         for reason in REASONS:
             assert f"import_reason_{reason}" in locale.strings, (code, reason)
+        assert "reimport_source_rate_limited" in locale.strings, code
     hebrew = LOCALES["he"].strings
-    assert not re.search("[A-Za-z]{4,}", hebrew["import_running"] + hebrew["import_reason_scroll_limit"])
+    for key, text in hebrew.items():
+        if key.startswith(("import_", "reimport_source")):
+            assert not re.search("[A-Za-z]", re.sub(r"\{\w+\}", "", text)), key

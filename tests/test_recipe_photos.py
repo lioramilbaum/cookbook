@@ -11,11 +11,9 @@ from migration_helpers import load_migration
 from sqlalchemy import create_engine, inspect
 from sqlalchemy.orm import sessionmaker
 
-from cookbook import main as cli
 from cookbook import recipe_photo_fetch, recipe_photo_import
 from cookbook.database import Base, session_scope
 from cookbook.models import Post, Recipe, RecipePhoto
-from cookbook.post_repository import load_recipes
 from cookbook.recipe_photo_fetch import PhotoBackfill
 from cookbook.recipe_photo_repository import (
     insert_recipe_photo,
@@ -80,101 +78,6 @@ def test_only_recipes_without_a_photo_are_downloaded(factory, monkeypatch) -> No
     assert load_recipe_photo(factory, "stored") == (b"kept", "image/jpeg")
 
 
-def test_recipe_with_post_but_empty_image_url_is_still_downloaded(factory, monkeypatch) -> None:
-    downloaded = []
-
-    def download(recipe):
-        downloaded.append(recipe.id)
-        return (b"image", "image/jpeg")
-
-    monkeypatch.setattr(recipe_photo_fetch, "download_photo", download)
-    # Reel with empty image_url but a valid post should still be downloaded (via post media URLs)
-    reel = _reel("reel-empty", image_url="")
-    assert recipe_photo_fetch.store_missing_photos(factory, [reel]) == 1
-    assert downloaded == ["reel-empty"]
-    assert photo_ids(factory) == {"reel-empty"}
-
-
-def test_download_with_empty_image_url_tries_only_shortcode_endpoints(monkeypatch) -> None:
-    requested = []
-
-    class Response:
-        def __init__(self, body: bytes) -> None:
-            self.body = body
-        def __enter__(self): return self
-        def __exit__(self, *args): return None
-        def read(self) -> bytes: return self.body
-
-    def urlopen(request, timeout):
-        requested.append(request.full_url)
-        if "media" in request.full_url:
-            return Response(b"image")
-        raise OSError("expired")
-
-    monkeypatch.setattr(recipe_photo_fetch, "urlopen", urlopen)
-    # Empty image_url should skip the URL and only try shortcode endpoints
-    recipe = _recipe("test", image_url="")
-    result = recipe_photo_fetch.download_photo(recipe)
-    assert result == (b"image", "image/jpeg")
-    # Should not have tried to fetch the empty string
-    assert "" not in requested
-    # Should have tried the media endpoints
-    assert any("media" in url for url in requested)
-
-
-def test_download_falls_back_to_instagram_media_endpoint(monkeypatch) -> None:
-    requested = []
-
-    class Response:
-        def __init__(self, body: bytes) -> None:
-            self.body = body
-
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *args) -> None:
-            return None
-
-        def read(self) -> bytes:
-            return self.body
-
-    def urlopen(request, timeout):
-        requested.append(request.full_url)
-        if "media" not in request.full_url:
-            raise OSError("expired")
-        return Response(b"image")
-
-    monkeypatch.setattr(recipe_photo_fetch, "urlopen", urlopen)
-    assert recipe_photo_fetch.download_photo(_recipe("abc", "https://cdn.example/x.png?sig=1")) == (b"image", "image/png")
-    assert requested == ["https://cdn.example/x.png?sig=1", "https://www.instagram.com/p/abc/media/?size=l"]
-
-
-def test_cli_stores_recipes_and_photos_without_writing_report_files(factory, tmp_path, monkeypatch) -> None:
-    (tmp_path / "cookbook.toml").write_text('username = "example"\nlimit = 5\nreverse = false\n')
-    monkeypatch.setattr(sys, "argv", ["cookbook", "--config", str(tmp_path / "cookbook.toml")])
-    monkeypatch.setattr(cli, "create_session_factory", lambda: factory)
-    monkeypatch.setattr(cli, "_fetch_posts_with_fallback", lambda *args: [_recipe("new")])
-    monkeypatch.setattr(recipe_photo_fetch, "download_photo", lambda recipe: (b"image", "image/jpeg"))
-    before = {path.name for path in tmp_path.iterdir()}
-
-    cli.main()
-
-    assert [recipe.id for recipe in load_recipes(factory, reverse=False)] == ["new"]
-    assert load_recipe_photo(factory, "new") == (b"image", "image/jpeg")
-    assert {path.name for path in tmp_path.iterdir()} == before
-
-
-def test_cli_strict_window_mode_writes_nothing(factory, tmp_path, monkeypatch) -> None:
-    (tmp_path / "cookbook.toml").write_text('username = "example"\nlimit = 5\nignore_cached_posts = true\n')
-    monkeypatch.setattr(sys, "argv", ["cookbook", "--config", str(tmp_path / "cookbook.toml")])
-    monkeypatch.setattr(cli, "create_session_factory", lambda: factory)
-    monkeypatch.setattr(cli, "_fetch_posts_with_fallback", lambda *args: [_recipe("new")])
-    monkeypatch.setattr(recipe_photo_fetch, "download_photo", lambda recipe: (b"image", "image/jpeg"))
-    cli.main()
-    assert load_recipes(factory, reverse=False) == []
-    assert photo_ids(factory) == set()
-
-
 def test_import_command_loads_existing_asset_files_and_keeps_them(factory, tmp_path, monkeypatch, capsys) -> None:
     assets = tmp_path / "lizapanelim_posts_assets"
     assets.mkdir()
@@ -192,48 +95,6 @@ def test_import_command_loads_existing_asset_files_and_keeps_them(factory, tmp_p
     assert load_recipe_photo(factory, "other") == (b"database copy wins", "image/png")
     assert "Imported 1 of 2" in capsys.readouterr().out
     assert sorted(path.name for path in assets.iterdir()) == ["BCP_gsMu-WY.jpg", "notes.txt", "other.png"]
-
-
-def test_reel_photo_bytes_are_stored_directly_without_url_download(factory, monkeypatch) -> None:
-    downloaded = []
-    monkeypatch.setattr(recipe_photo_fetch, "download_photo", lambda r: downloaded.append(r.id) or None)
-    reel = _reel("reel-abc")
-    reel._photo_bytes = b"JPEG_COVER"
-    reel._photo_content_type = "image/jpeg"
-    assert recipe_photo_fetch.store_missing_photos(factory, [reel]) == 1
-    assert downloaded == []
-    assert load_recipe_photo(factory, "reel-abc") == (b"JPEG_COVER", "image/jpeg")
-
-
-def test_reel_without_prefetched_bytes_falls_back_to_url_download(factory, monkeypatch) -> None:
-    monkeypatch.setattr(recipe_photo_fetch, "download_photo", lambda r: (b"downloaded", "image/jpeg"))
-    reel = _reel("reel-xyz")
-    assert recipe_photo_fetch.store_missing_photos(factory, [reel]) == 1
-    assert load_recipe_photo(factory, "reel-xyz") == (b"downloaded", "image/jpeg")
-
-
-def test_reel_fallback_url_uses_reel_path_not_post_path(monkeypatch) -> None:
-    requested = []
-
-    class Response:
-        def __init__(self, body: bytes) -> None:
-            self.body = body
-        def __enter__(self): return self
-        def __exit__(self, *args): return None
-        def read(self) -> bytes: return self.body
-
-    def urlopen(request, timeout):
-        requested.append(request.full_url)
-        if "reel" in request.full_url:
-            return Response(b"image")
-        raise OSError("expired")
-
-    monkeypatch.setattr(recipe_photo_fetch, "urlopen", urlopen)
-    reel = _reel("Dabc123", image_url="https://cdn.example/x.jpg")
-    result = recipe_photo_fetch.download_photo(reel)
-    assert result == (b"image", "image/jpeg")
-    assert any("reel" in url for url in requested)
-    assert not any("/p/" in url for url in requested)
 
 
 def test_migration_creates_the_table_the_model_expects() -> None:
@@ -342,3 +203,22 @@ def test_backfill_caps_downloads_per_pass(factory, monkeypatch) -> None:
     backfill = PhotoBackfill(factory, lambda: None, max_per_pass=2)
     backfill.run_once()
     assert len(calls) == 2
+
+
+def test_empty_image_url_is_not_downloaded(factory, monkeypatch) -> None:
+    requested = []
+    monkeypatch.setattr(recipe_photo_fetch, "_fetch", lambda url: requested.append(url) or b"image")
+    # A post without a picture URL is imported without a photo; nothing is requested.
+    reel = _reel("reel-empty", image_url="")
+    assert recipe_photo_fetch.store_missing_photos(factory, [reel]) == 0
+    assert requested == []
+    assert photo_ids(factory) == set()
+
+
+def test_download_photo_requests_only_the_stored_url(monkeypatch) -> None:
+    requested = []
+    monkeypatch.setattr(recipe_photo_fetch, "_fetch", lambda url: requested.append(url) or b"image")
+    recipe = _reel("reel-url", image_url="https://cdn.example/cover.jpg")
+    assert recipe_photo_fetch.download_photo(recipe) == (b"image", "image/jpeg")
+    assert requested == ["https://cdn.example/cover.jpg"]
+    assert all("instagram.com" not in url for url in requested)

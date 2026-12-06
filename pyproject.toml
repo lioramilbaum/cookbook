@@ -5,8 +5,6 @@ description = "Utilities for fetching Instagram profile posts"
 requires-python = ">=3.11"
 dependencies = [
   "alembic==1.19.2",
-  "instaloader==4.15.3",
-  "playwright==1.62.0",
   "psycopg[binary]==3.3.5",
   "python-dotenv==1.2.2",
   "sqlalchemy==2.0.52",
@@ -36,6 +34,7 @@ prepend_sys_path = ["."]
 
 [dependency-groups]
 dev = [
+    "playwright==1.62.0",
     "pytest==9.1.1",
 ]
 

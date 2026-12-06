@@ -1,35 +1,54 @@
 # Cookbook
 
 Python tools for importing recipes and serving a personal cookbook.
-See [QUICK_START.md](QUICK_START.md) for scraper instructions.
+See [QUICK_START.md](QUICK_START.md) to run it, and [INSTAGRAM_API.md](INSTAGRAM_API.md) for the API token.
 
-## Import the next post from the application
+## Import new posts
 
-Use **ייבוא הפוסט הבא מהסוף** (Import next post from the end) beside Add recipe
-in the cookbook header. The application runs the existing Instagram browser
-scraper directly—no AI service, chat, or terminal command is involved.
-Each click selects the oldest profile post by its publication timestamp, skipping
-all stored posts, including hidden posts. Only the requested profile timeline is
-used; unrelated feed links and DOM discovery order do not determine selection.
-The browser must receive Instagram's explicit end-of-pagination signal before
-selecting a post. A stalled or incomplete scan imports nothing. The configured profile,
-credentials, and browser session are reused; the report limit does not limit
-these individual imports.
+Click **ייבוא פוסטים חדשים** (Import new posts) beside Add recipe in the cookbook
+header. The importer reads your profile through Meta's official Instagram Graph API
+(Business Discovery). It does not use a browser or log in to Instagram. Setup is in
+[INSTAGRAM_API.md](INSTAGRAM_API.md).
 
-Imports run in the background and may take several minutes while the scraper
-scrolls the profile. An animated image shows the number of unique posts reviewed,
-including previously imported posts, while the button prevents overlapping jobs
-across tabs. The total is unknown during scanning. After a successful import,
-the page refreshes automatically and opens the imported recipe once, without a
-completion notice. Closing it returns to the cookbook; later refreshes do not reopen it.
-Failures and an exhausted feed are shown in the page. Jobs time out after 30 minutes. A server
-restart interrupts an active job; refresh the cookbook before retrying.
+- Every post of the configured profile that is not in the cookbook is imported,
+  newest first. Posts already stored are skipped.
+- Hidden posts count as already stored and are never imported again.
+- Each post is saved as soon as it is read, so a stop keeps the posts already imported.
+- The page shows "Posts reviewed: n of total" and "Imported: n". When Instagram asks
+  the importer to slow down, the page counts down the wait.
+- The server log gets numbers-only lines: `Instagram API waiting: ...` when a wait starts,
+  and `Instagram API usage: ...` at the end of every run. See
+  [INSTAGRAM_API.md](INSTAGRAM_API.md#log-lines).
+- A run stops after 6 hours at most, and the next click continues.
+- After a run that finishes without a stop and imports exactly one post, the page opens
+  that recipe once, after the refresh. Otherwise the cookbook simply refreshes.
+- Pasting an Instagram link into a recipe fills it in only when the post belongs to the
+  configured profile. Other links are saved as manual recipes with their link.
 
-Compose includes Chromium and its system dependencies. For a host-run server,
-install it with `uv run playwright install chromium`. Instagram credentials must
-already be configured in the local `.env`; login challenges may still require
-restoring a valid session. This button is available only on the hosted cookbook.
-Opening a page never starts an import.
+The button is available only on the hosted cookbook. Opening a page never starts an import.
+
+### Observed on one profile, December 2026
+
+Measurements from one live run. They are not Meta's documented limits.
+
+- The API reported 1,730 posts for the profile, but returned 1,735 items across its pages.
+  The reason is unexplained; no duplicate was stored.
+- The first run imported 1,689 posts in 6,643 seconds (about 1 h 51 min). About 3,600
+  seconds of that was one rate-limit wait, which began after 31 page requests made over
+  47 minutes. The run resumed by itself and finished.
+- A repeat run right after imported nothing: 128 seconds, 36 requests, no wait.
+- Right after those runs, a URL import returned `rate_limited` in under 2 seconds.
+- Recipe photos took about 270 MB in PostgreSQL for about 1,740 photos. Two imported
+  posts had no photo.
+
+### Known limitations
+
+- A run that walks the whole profile uses most of the hourly allowance. For up to about
+  an hour afterwards, a URL import or "Refresh Instagram source" can fail with the
+  rate-limit message, and another run may pause.
+- Every run walks the whole profile: about 36 requests and about 2 minutes for 1,735
+  posts when nothing is new.
+- Meta does not document the allowance per endpoint. It was only observed.
 
 ## Recipes I made
 
@@ -136,9 +155,7 @@ is idempotent: it adds missing shortcodes and never overwrites existing rows.
 After this one-time import, normal `cookbook` runs use PostgreSQL as the post
 source of truth. They store new recipes and their photos in the database and no
 longer write JSON or HTML report files; the server renders the pages. The
-`output` key in `cookbook.toml` is no longer used and is ignored if present. With
-`ignore_cached_posts = true` the command only fetches and reports; it writes
-nothing.
+`output` key in `cookbook.toml` is no longer used and is ignored if present.
 
 Photos cached in an earlier `*_posts_assets/` directory are imported once, keeping
 the files:
@@ -272,7 +289,9 @@ docker compose exec -T -e PYTHONPATH=/data/src app python /data/scripts/verify_p
 
 `make backup` writes a timestamped dump (`.private-backups/cookbook-YYYYmmdd-HHMMSS.dump`,
 readable only by you, git-ignored) and keeps the newest 30; change that with
-`make backup KEEP=10`. Run it before upgrades and before anything destructive,
+`make backup KEEP=10`. Recipe photos are stored in PostgreSQL: on one profile, about
+1,740 photos took about 270 MB, so each dump grows by about the same amount. Run
+`make backup` before upgrades and before anything destructive,
 and copy the folder somewhere off this machine now and then. To restore, load a
 dump into a separate database first:
 

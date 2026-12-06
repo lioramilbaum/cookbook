@@ -29,8 +29,8 @@ make up
 make down
 ```
 
-Use `uv run playwright install chromium` when working on the browser scraper
-for the first time. Run pending local database migrations with
+Use `uv run playwright install chromium` before running the browser UI tests for the
+first time. Run pending local database migrations with
 `uv run alembic -c pyproject.toml upgrade head`.
 
 ## Implementation conventions
@@ -39,13 +39,13 @@ for the first time. Run pending local database migrations with
   `from __future__ import annotations` in modules that already use it.
 - Prefer standard-library facilities unless a project dependency is clearly
   warranted.
-- Keep scraping, configuration, persistence, report rendering, and HTTP-server
-  responsibilities in their existing modules rather than coupling them.
+- Keep Instagram API access, configuration, persistence, report rendering, and
+  HTTP-server responsibilities in their existing modules rather than coupling them.
 - Preserve user data: post JSON, titles, notes, shopping lists, generated HTML,
   and cached assets are application data. Do not delete, rename, or regenerate
   it unintentionally.
-- Treat credentials, sessions, `.env`, and scraper output as sensitive/local;
-  never commit them or expose their contents in logs/tests.
+- Treat credentials, API tokens, sessions, and `.env` as sensitive/local; never
+  commit them or expose their contents in logs/tests.
 - Add or update focused `pytest` coverage for behavior changes, especially for
   file-backed data and rendered HTML.
 
@@ -66,7 +66,7 @@ for the first time. Run pending local database migrations with
 
 - Run the smallest relevant test first, then `uv run pytest` when practical.
 - Check `git diff --check` and ensure only intended files changed.
-- Update `README.md`, `QUICK_START.md`, or `BROWSER_SCRAPER.md` when commands,
+- Update `README.md`, `QUICK_START.md`, or `INSTAGRAM_API.md` when commands,
   configuration, or user-facing behavior changes.
 
 ## Bugs and regression tests

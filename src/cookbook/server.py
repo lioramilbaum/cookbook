@@ -26,7 +26,9 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .config import load_config
 from .database import create_session_factory, session_scope
+from .import_reasons import REASONS
 from .import_service import ImportService
+from .instagram_api import InstagramApiError
 from .made_date_repository import (
     add_made_date,
     list_made_dates,
@@ -747,9 +749,19 @@ def make_handler(
                 except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
                     self._json_response(400, {"error": "Expected a JSON object with a url"})
                     return
-                result = import_post_by_url(root, factory, url)
+                try:
+                    result = import_post_by_url(root, factory, url)
+                except InstagramApiError as error:
+                    # Numbers and the reason code only; the URL, shortcode and Meta's message stay out.
+                    print(f"Instagram URL import stopped: {error.diagnostic()}", file=sys.stderr, flush=True)
+                    self._json_response(503, {"error": REASONS[error.reason], "code": error.reason})
+                    return
+                except Exception as error:  # noqa: BLE001 - fixed reply; the message can hold a URL or a token.
+                    print(f"Instagram URL import failed: {type(error).__name__}", file=sys.stderr, flush=True)
+                    self._json_response(503, {"error": "Failed to import post from Instagram", "code": "import_failed"})
+                    return
                 if result is None:
-                    self._json_response(503, {"error": "Failed to import post from Instagram"})
+                    self._json_response(404, {"error": "Post not found in the configured Instagram profile"})
                     return
                 shortcode, source, source_name, image_url = result
 

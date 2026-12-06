@@ -500,18 +500,18 @@ def test_import_by_url_endpoint_returns_shortcode(tmp_path, monkeypatch) -> None
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine)
-    monkeypatch.setattr(server, "import_post_by_url", lambda root, fac, url: ("Dcnm2wQtTVk", "lizapanelim", "ליזה פאנלים", "https://images.example/post.jpg"))
+    monkeypatch.setattr(server, "import_post_by_url", lambda root, fac, url: ("Sc0001", "example_source", "Example Profile", "https://images.example/post.jpg"))
     handler_type = server.make_handler(tmp_path, factory)
     handler = object.__new__(handler_type)
     responses: list[Any] = []
     handler._json_response = lambda code, body: responses.append((code, body))
 
-    body = json.dumps({"url": "https://www.instagram.com/p/Dcnm2wQtTVk/"}).encode()
+    body = json.dumps({"url": "https://www.instagram.com/p/Sc0001/"}).encode()
     handler.headers = {"Content-Length": str(len(body)), "Content-Type": "application/json"}
     handler.rfile = __import__("io").BytesIO(body)
     handler.path = "/api/import-instagram-url"
     handler.do_POST()
-    assert responses.pop() == (200, {"id": "Dcnm2wQtTVk", "source": "lizapanelim", "sourceName": "ליזה פאנלים", "imageUrl": "https://images.example/post.jpg"})
+    assert responses.pop() == (200, {"id": "Sc0001", "source": "example_source", "sourceName": "Example Profile", "imageUrl": "https://images.example/post.jpg"})
     engine.dispose()
 
 
@@ -538,8 +538,8 @@ def test_import_by_url_endpoint_validates_request_body(tmp_path, monkeypatch) ->
     assert post(b'{"url": "https://www.instagram.com/p/abc/"}', "text/plain") == 400
 
 
-def test_import_by_url_endpoint_returns_503_when_scraper_fails(tmp_path, monkeypatch) -> None:
-    """Regression: a failed scrape must return 503, not a crash."""
+def test_import_by_url_endpoint_returns_404_when_post_is_not_in_the_profile(tmp_path, monkeypatch) -> None:
+    """A post outside the configured profile is "not found", so the page saves a manual recipe."""
     import json
 
     monkeypatch.setattr(server, "import_post_by_url", lambda root, fac, url: None)
@@ -548,12 +548,68 @@ def test_import_by_url_endpoint_returns_503_when_scraper_fails(tmp_path, monkeyp
     responses: list[Any] = []
     handler._json_response = lambda code, body: responses.append((code, body))
 
-    body = json.dumps({"url": "https://www.instagram.com/p/Dcnm2wQtTVk/"}).encode()
+    body = json.dumps({"url": "https://www.instagram.com/p/Sc0001/"}).encode()
     handler.headers = {"Content-Length": str(len(body)), "Content-Type": "application/json"}
     handler.rfile = __import__("io").BytesIO(body)
     handler.path = "/api/import-instagram-url"
     handler.do_POST()
-    assert responses.pop()[0] == 503
+    assert responses.pop() == (404, {"error": "Post not found in the configured Instagram profile"})
+
+
+def test_import_by_url_endpoint_returns_503_with_a_fixed_reason_when_the_api_fails(tmp_path, monkeypatch) -> None:
+    """An API failure returns the fixed reason text and never the token."""
+    import json
+
+    from cookbook.import_reasons import REASONS
+    from cookbook.instagram_api import InstagramApiError
+    from instagram_fakes import TOKEN
+
+    def failing(root, fac, url):
+        raise InstagramApiError("token_invalid", http_status=401)
+
+    monkeypatch.setattr(server, "import_post_by_url", failing)
+    handler_type = server.make_handler(tmp_path, None)
+    handler = object.__new__(handler_type)
+    responses: list[Any] = []
+    handler._json_response = lambda code, body: responses.append((code, body))
+
+    body = json.dumps({"url": "https://www.instagram.com/p/Sc0001/"}).encode()
+    handler.headers = {"Content-Length": str(len(body)), "Content-Type": "application/json"}
+    handler.rfile = __import__("io").BytesIO(body)
+    handler.path = "/api/import-instagram-url"
+    handler.do_POST()
+    status, payload = responses.pop()
+    assert (status, payload) == (503, {"error": REASONS["token_invalid"], "code": "token_invalid"})
+    assert TOKEN not in json.dumps(payload)
+
+
+def test_import_by_url_endpoint_hides_unexpected_errors_behind_a_fixed_reply(tmp_path, monkeypatch, capsys) -> None:
+    """Any other failure (bad config, database error) gets a fixed 503, never its message."""
+    import json
+
+    sentinel = "SENTINEL-do-not-log-db-detail"
+
+    def broken(root, fac, url):
+        raise RuntimeError(f"database said {sentinel}")
+
+    monkeypatch.setattr(server, "import_post_by_url", broken)
+    handler_type = server.make_handler(tmp_path, None)
+    handler = object.__new__(handler_type)
+    responses: list[Any] = []
+    handler._json_response = lambda code, body: responses.append((code, body))
+
+    body = json.dumps({"url": "https://www.instagram.com/p/Sc0001/"}).encode()
+    handler.headers = {"Content-Length": str(len(body)), "Content-Type": "application/json"}
+    handler.rfile = io.BytesIO(body)
+    handler.path = "/api/import-instagram-url"
+    handler.do_POST()
+
+    status, payload = responses.pop()
+    assert (status, payload) == (503, {"error": "Failed to import post from Instagram", "code": "import_failed"})
+    assert sentinel not in json.dumps(payload)
+    captured = capsys.readouterr()
+    assert sentinel not in captured.out + captured.err
+    assert "Instagram URL import failed: RuntimeError" in captured.err
 
 
 def test_recipe_photo_served_from_database_including_legacy_saved_urls(tmp_path) -> None:
@@ -721,3 +777,31 @@ def test_trello_card_request_does_not_overwrite_database_url(tmp_path, monkeypat
     engine.dispose()
 
     engine.dispose()
+
+
+def test_import_by_url_endpoint_logs_only_numbers_when_the_api_is_rate_limited(tmp_path, monkeypatch, capsys) -> None:
+    """The server log gets the reason and numbers, never the URL, shortcode or Meta's message."""
+    import json
+
+    from cookbook.import_reasons import REASONS
+    from cookbook.instagram_api import InstagramApiError
+
+    def limited(root, fac, url):
+        raise InstagramApiError("rate_limited", http_status=503, code=4)
+
+    monkeypatch.setattr(server, "import_post_by_url", limited)
+    handler_type = server.make_handler(tmp_path, None)
+    handler = object.__new__(handler_type)
+    responses: list[Any] = []
+    handler._json_response = lambda code, body: responses.append((code, body))
+
+    body = json.dumps({"url": "https://www.instagram.com/p/Sc0001/"}).encode()
+    handler.headers = {"Content-Length": str(len(body)), "Content-Type": "application/json"}
+    handler.rfile = __import__("io").BytesIO(body)
+    handler.path = "/api/import-instagram-url"
+    handler.do_POST()
+
+    assert responses.pop() == (503, {"error": REASONS["rate_limited"], "code": "rate_limited"})
+    err = capsys.readouterr().err
+    assert err.splitlines() == ["Instagram URL import stopped: reason=rate_limited http=503 code=4 subcode=0"]
+    assert "Sc0001" not in err
