@@ -33,8 +33,12 @@ _FROZEN = {
     "20260919_02_rename_tables_to_match_models.py": "00169e9c5e816ef729de735d43807d437d4570e6fb19d740eb080f2e754d8135",
     "20260919_03_rename_source_other_to_unknown.py": "2da047ffa54b2040ea80e884cc82828994b4c4715319fe9a3c857eac5761e945",
     "20260921_01_recipe_photos.py": "f5cf3cdb7028769b6d8b2b138d3686de40dcf55f126885bed7de95fe994c3a96",
+    "20260925_01_add_source_name.py": "53c68f52c10443b951066aed474d742a60119b993e916fae43b444d382c87a5b",
+    "20260925_02_populate_source_name.py": "f057605fe83b6ee52aeca5add6adf50b6cfd73fb7ea49076d155f33c5320197b",
     "20260927_01_unify_custom_recipes.py": "9fd96d1ebae7524cf556dbcb11ebd38d2ecd5f63733d44a389b78df14070e625",
     "20260927_02_recipe_made_dates.py": "7957968705741a424aa9ae707d818c7bd947507b77397d14cf731301c741516b",
+    "20260928_01_simplify_added_via.py": "af7a216c43a856e4e6f0d28f0e6474e45fcabb4b8a2c6b4345abe364b18bc129",
+    "20261019_01_recipe_ratings.py": "9543ad239594bc5bcb69f1215aa0f6e5196dca00c55114bc9331f4d5c30ba09b",
 }
 
 
