@@ -743,13 +743,15 @@ def render_html(
           if (newestBaseId) state.order.push(newestBaseId);
         }}
         state.order = state.order.filter((id) => availableIds.has(id));
-        allRecipes().forEach((recipe) => {{ if (!state.order.includes(recipe.id)) state.order.push(recipe.id); }});
+        const orderedIds = new Set(state.order);
+        allRecipes().forEach((recipe) => {{ if (!orderedIds.has(recipe.id)) {{ orderedIds.add(recipe.id); state.order.push(recipe.id); }} }});
 
         // Source data owns the order of imported recipes. Preserve browser-only
         // recipes in their existing slots when the source order changes.
         const sourceOrder = baseRecipes.filter((recipe) => recipe.added_via !== "manual").map((recipe) => recipe.id);
         let sourceIndex = 0;
-        const mapSourceOrder = (id) => {{ const r = baseRecipes.find((x) => x.id === id); return r && r.added_via !== "manual" ? sourceOrder[sourceIndex++] : id; }};
+        const baseById = new Map(baseRecipes.map((recipe) => [recipe.id, recipe]));
+        const mapSourceOrder = (id) => {{ const r = baseById.get(id); return r && r.added_via !== "manual" ? sourceOrder[sourceIndex++] : id; }};
         state.order = state.order.map(mapSourceOrder);
 
         const safeLink = (value) => {{
@@ -816,7 +818,9 @@ def render_html(
           card.querySelector(".rate-up").setAttribute("aria-pressed", String(rating === "up"));
           card.querySelector(".rate-down").setAttribute("aria-pressed", String(rating === "down"));
         }};
-        const updateCard = (card, recipe) => {{
+        // Grid cards hide the prerequisite picker, so only the popup card lists every other recipe;
+        // filling it on each grid card would build one option per pair of recipes.
+        const updateCard = (card, recipe, withPrerequisites = card.parentElement !== grid) => {{
           card.querySelector(".recipe-detail-link").textContent = recipe.title;
           const detailUrl = `index.html?recipe=${{encodeURIComponent(recipe.id)}}`;
           card.querySelector(".recipe-detail-link").href = detailUrl;
@@ -861,7 +865,7 @@ def render_html(
           instructionsBox.querySelector("pre").textContent = instructions;
           const prerequisiteSelect = card.querySelector(".recipe-prerequisite select");
           prerequisiteSelect.replaceChildren(new Option({t.js('no_prerequisite')}, ""));
-          grid.querySelectorAll("[data-recipe-id]").forEach((candidateCard) => {{
+          if (withPrerequisites) grid.querySelectorAll("[data-recipe-id]").forEach((candidateCard) => {{
             const candidate = recipeFromCard(candidateCard);
             if (candidate.id !== recipe.id) prerequisiteSelect.add(new Option(candidate.title, candidate.id));
           }});
@@ -883,10 +887,10 @@ def render_html(
           card.dataset.recipe = JSON.stringify(recipe);
           renderRating(card, recipe.id);
         }};
-        const createCard = (recipe) => {{
+        const createCard = (recipe, withPrerequisites = false) => {{
           const card = document.createElement("article"); card.className = "card"; card.dataset.recipeId = recipe.id; card.id = `recipe-${{encodeURIComponent(recipe.id)}}`;
           card.innerHTML = '{card_template}';
-          updateCard(card, recipe); return card;
+          updateCard(card, recipe, withPrerequisites); return card;
         }};
         const recipeFromCard = (card) => JSON.parse(card.dataset.recipe);
         const gridCard = (id) => grid.querySelector(`[data-recipe-id="${{CSS.escape(id)}}"]`);
@@ -1065,7 +1069,7 @@ def render_html(
         const showRecipe = (id, updateUrl = true) => {{
           const selectedCard = gridCard(id); if (!selectedCard) return;
           const recipe = recipeFromCard(selectedCard);
-          const card = createCard(recipe); card.removeAttribute("id");
+          const card = createCard(recipe, true); card.removeAttribute("id");
           card.append(form);
           recipePageCard.replaceChildren(card);
           openEditor(recipe, recipe.added_via === "manual", true);

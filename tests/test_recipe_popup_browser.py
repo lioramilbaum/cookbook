@@ -204,3 +204,48 @@ def test_notes_and_prerequisite_panels_open_only_when_they_hold_data(page) -> No
     expect(page.locator("#recipe-title")).to_have_value("Soup")
     expect(popup.locator(".recipe-notes")).not_to_have_attribute("open", "")
     expect(popup.locator(".recipe-prerequisite-panel")).not_to_have_attribute("open", "")
+
+
+def test_prerequisite_survives_saving_and_can_be_cleared_from_the_popup(page) -> None:
+    store = _serve(page)
+    store["state"] = {
+        "overrides": {
+            "r1": {
+                "id": "r1", "title": "Salad", "sourceUrl": "", "source": "lizapanelim",
+                "recipeUrl": "", "recipeName": "", "recipeUrls": [], "recipeNames": [], "imageUrl": "",
+                "ingredients": [], "instructions": "", "prerequisiteId": "r2", "notes": "",
+            }
+        },
+        "custom": [],
+    }
+    page.goto(f"{BASE}/index.html")
+    grid_picker_options = page.locator('#recipe-grid [data-recipe-id="r1"] .recipe-prerequisite select option')
+    popup = page.locator("#recipe-page")
+    prerequisite = popup.locator(".recipe-prerequisite select")
+
+    page.locator("#recipe-grid .recipe-detail-link", has_text="Salad").click()
+    expect(popup).to_be_visible()
+    expect(prerequisite).to_have_value("r2")
+    expect(popup.locator(".prerequisite-link")).to_be_visible()
+    expect(popup.locator(".prerequisite-link")).to_have_attribute("data-open-recipe", "r2")
+    expect(grid_picker_options).to_have_count(1)
+
+    # The popup form is the edit form; saving it without changes keeps the prerequisite.
+    popup.locator("#recipe-form button[type=submit]").click()
+    page.wait_for_function("!document.getElementById('recipe-page').open")
+    assert store["puts"][-1]["overrides"]["r1"]["prerequisiteId"] == "r2"
+    expect(grid_picker_options).to_have_count(1)
+
+    page.locator("#recipe-grid .recipe-detail-link", has_text="Salad").click()
+    expect(popup).to_be_visible()
+    prerequisite.select_option("")
+    page.wait_for_function("document.querySelector('#recipe-page .prerequisite-status').textContent !== ''")
+    assert store["puts"][-1]["overrides"]["r1"]["prerequisiteId"] == ""
+    expect(grid_picker_options).to_have_count(1)
+
+    page.locator("#close-recipe-page").click()
+    page.wait_for_function("!document.getElementById('recipe-page').open")
+    page.locator("#recipe-grid .recipe-detail-link", has_text="Salad").click()
+    expect(popup).to_be_visible()
+    expect(prerequisite).to_have_value("")
+    expect(popup.locator(".prerequisite-link")).to_be_hidden()
