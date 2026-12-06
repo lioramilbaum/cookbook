@@ -3,27 +3,53 @@
 Python tools for importing recipes and serving a personal cookbook.
 See [QUICK_START.md](QUICK_START.md) for scraper instructions.
 
-## Import the next post from the application
+## Import new posts from the application
 
-Use **ייבוא הפוסט הבא מהסוף** (Import next post from the end) beside Add recipe
-in the cookbook header. The application runs the existing Instagram browser
-scraper directly—no AI service, chat, or terminal command is involved.
-Each click selects the oldest profile post by its publication timestamp, skipping
-all stored posts, including hidden posts. Only the requested profile timeline is
-used; unrelated feed links and DOM discovery order do not determine selection.
-The browser must receive Instagram's explicit end-of-pagination signal before
-selecting a post. A stalled or incomplete scan imports nothing. The configured profile,
-credentials, and browser session are reused; the report limit does not limit
-these individual imports.
+Use **ייבוא פוסטים חדשים** (Import new posts) beside Add recipe in the cookbook
+header. The application runs the existing Instagram browser scraper directly—no AI
+service, chat, or terminal command is involved.
+
+Each click imports up to 50 unseen profile posts, oldest first. Each post is saved
+as soon as it is fetched, so an interrupted run keeps what it finished. When posts
+remain, the page says so; click again to continue. Stored posts, including hidden
+posts, are skipped. Only the requested profile timeline is used; unrelated feed
+links and DOM discovery order do not determine selection. A post that Instagram
+no longer serves is skipped and does not count as remaining. A photo that cannot be
+stored does not stop the batch: the post is still imported and counted.
+
+The cookbook keeps a **sync point**: the newest post seen by a run that imported
+everything it found. Later runs scroll from the top and stop once they reach posts
+that are already known, so routine imports scan only recent posts. A full scan of the
+profile runs at least once every 7 days. If a post at or before the sync point is
+not stored locally, the run keeps scanning to the end of the profile. A stalled or
+incomplete scan imports nothing and shows its reason, as before.
 
 Imports run in the background and may take several minutes while the scraper
 scrolls the profile. An animated image shows the number of unique posts reviewed,
-including previously imported posts, while the button prevents overlapping jobs
-across tabs. The total is unknown during scanning. After a successful import,
-the page refreshes automatically and opens the imported recipe once, without a
-completion notice. Closing it returns to the cookbook; later refreshes do not reopen it.
-Failures and an exhausted feed are shown in the page. Jobs time out after 30 minutes. A server
-restart interrupts an active job; refresh the cookbook before retrying.
+and the count of posts imported so far, while the button prevents overlapping jobs
+across tabs. After a run that imported exactly one post, the page refreshes and opens
+that recipe once, without a completion notice. Closing it returns to the cookbook;
+later refreshes do not reopen it. Each run has a 25-minute time budget
+(`--time-budget-seconds`) that includes the profile scan. Every run attempts at least one
+post, so a slow scan still makes progress; after that, the budget is checked before each
+post. A run that runs out of time before importing anything reports that it stopped for
+time and asks you to click again.
+The job itself times out after 30 minutes. A server
+restart interrupts an active job; refresh the cookbook before retrying. The server
+log records one line per job, `Import job finished: code=<code> seconds=<seconds>
+imported=<count>`.
+
+The sync point is stored in the `profile_import_states` table. Apply the migration
+with `make up`, which runs `alembic upgrade head` when the container starts. For a
+host-run database, run `uv run alembic -c pyproject.toml upgrade head`. Before the
+migration is applied, imports still work but always scan the whole profile.
+
+To catch up on a large backlog from a terminal, run the importer without a time
+limit and with a larger batch:
+
+```sh
+uv run python -m cookbook.post_import_job --directory . --max-posts 150 --time-budget-seconds 0
+```
 
 Compose includes Chromium and its system dependencies. For a host-run server,
 install it with `uv run playwright install chromium`. Instagram credentials must

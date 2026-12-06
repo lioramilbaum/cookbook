@@ -103,11 +103,8 @@ def test_scraper_reports_distinct_valid_timeline_posts_including_stored(monkeypa
     monkeypatch.setattr(scraper, '_load_playwright', lambda: SimpleNamespace(sync_playwright=Driver))
     monkeypatch.setattr(scraper, '_new_context', lambda *args, **kwargs: Context())
     monkeypatch.setattr(scraper, '_context_has_session', lambda _: True)
-    monkeypatch.setattr(scraper, '_verify_profile_access', lambda *args: True)
-    session = tmp_path / 'session'
-    session.touch()
-    monkeypatch.setattr(scraper, '_browser_session_path', lambda _: session)
-    def open_profile(*args):
+    def verify(*args):
+        # Verification navigates to the profile, so its responses must reach the observer.
         def response(payload):
             callbacks['response'](SimpleNamespace(url='https://instagram.test/graphql', json=lambda: payload))
         def payload(nodes):
@@ -117,8 +114,13 @@ def test_scraper_reports_distinct_valid_timeline_posts_including_stored(monkeypa
                           {'code': 'invalid!'}, {'code': 'other', 'taken_at': 2}]))
         response({'data': {'unrelated_feed': {'edges': [{'node': {'code': 'private'}}]}}})
         response(payload([{'code': 'other', 'taken_at': 2}]))
-    monkeypatch.setattr(scraper, '_open_profile', open_profile)
-    monkeypatch.setattr(scraper, '_scroll_profile_until_complete', lambda page, username, timeline: timeline.paths())
+        return True
+    monkeypatch.setattr(scraper, '_verify_profile_access', verify)
+    session = tmp_path / 'session'
+    session.touch()
+    monkeypatch.setattr(scraper, '_browser_session_path', lambda _: session)
+    monkeypatch.setattr(scraper, '_scroll_profile_until_complete',
+                        lambda page, username, timeline, **kwargs: timeline.paths())
     counts = []
     assert scraper.fetch_posts_browser('profile', login_user='user', login_pass='password',
                                        session_file=str(session), feed_position_from_end=1,

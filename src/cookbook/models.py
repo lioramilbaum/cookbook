@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import (
     JSON,
+    BigInteger,
     Boolean,
     CheckConstraint,
     Date,
+    DateTime,
     ForeignKey,
     Integer,
     LargeBinary,
@@ -127,6 +129,16 @@ class RecipeState(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     revision: Mapped[int] = mapped_column(Integer)
     payload: Mapped[dict[str, Any]] = mapped_column(JSON)
+
+
+class ProfileImportState(Base):
+    """Sync point for the profile import: the newest post seen by a complete scan."""
+
+    __tablename__ = "profile_import_states"
+
+    username: Mapped[str] = mapped_column(Text, primary_key=True)
+    synced_through_taken_at: Mapped[int] = mapped_column(BigInteger)
+    full_scan_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
 
 
 class ShoppingListState(Base):

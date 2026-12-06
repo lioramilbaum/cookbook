@@ -35,6 +35,7 @@ _FROZEN = {
     "20260921_01_recipe_photos.py": "f5cf3cdb7028769b6d8b2b138d3686de40dcf55f126885bed7de95fe994c3a96",
     "20260927_01_unify_custom_recipes.py": "9fd96d1ebae7524cf556dbcb11ebd38d2ecd5f63733d44a389b78df14070e625",
     "20260927_02_recipe_made_dates.py": "7957968705741a424aa9ae707d818c7bd947507b77397d14cf731301c741516b",
+    "20261206_01_profile_import_state.py": "af5eaddc395a695180024d5d587fa1ea8ae67c8bfbf79f7b2c842abb175ffa1c",
 }
 
 

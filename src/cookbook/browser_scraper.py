@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import importlib
+import random
 import re
 import time
 from collections import Counter
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -15,7 +17,7 @@ from urllib.parse import urlsplit
 
 from .import_reasons import REASONS
 from .models import Post, Recipe
-from .profile_timeline import ProfileTimeline
+from .profile_timeline import ProfileTimeline, sync_point_consistent, sync_point_reached
 
 
 class IncompleteProfileError(RuntimeError):
@@ -24,6 +26,30 @@ class IncompleteProfileError(RuntimeError):
     def __init__(self, code: str) -> None:
         super().__init__(REASONS[code])
         self.code = code
+
+
+class PostUnavailableError(RuntimeError):
+    """A post's detail page is gone or not visible to the signed-in account."""
+
+
+class SessionChallengeError(RuntimeError):
+    """Instagram redirected the detail browser to a login or challenge page."""
+
+
+@dataclass
+class BatchResult:
+    """Outcome of one bounded import run over the profile timeline."""
+
+    imported: int
+    remaining: int
+    scan_mode: str
+    scan_complete: bool
+    newest_taken_at: int | None
+    stopped_early: bool
+    # Smallest taken_at among posts skipped as unavailable; the sync point must stay below it.
+    skipped_oldest_taken_at: int | None = None
+    # True when the time budget, not a challenge or the batch cap, ended the run.
+    stopped_for_time: bool = False
 
 
 def _normalize_instagram_image_url(image_url: str) -> str:
@@ -271,11 +297,17 @@ def _select_unseen_media_paths(
     return [unseen_paths[position]] if position >= 0 else []
 
 
-def _scroll_profile_timeline(page: Any, timeline: ProfileTimeline) -> list[str]:
-    """Wait for profile pagination completion; unrelated feeds cannot advance it."""
+def _scroll_profile_timeline(
+    page: Any, timeline: ProfileTimeline, stop: Callable[[], bool] | None = None
+) -> list[str]:
+    """Wait for profile pagination completion; unrelated feeds cannot advance it.
+
+    ``stop`` ends the wait early once the caller has proof that the rest of the
+    timeline is already known. It never turns a stalled scan into a complete one.
+    """
     idle = 0
     for _ in range(4000):
-        if timeline.complete:
+        if timeline.complete or (stop is not None and stop()):
             return timeline.paths()
         previous_count = len(timeline.posts)
         page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
@@ -292,17 +324,20 @@ def _scroll_profile_timeline(page: Any, timeline: ProfileTimeline) -> list[str]:
             if len(timeline.posts) > previous_count:
                 idle = 0
         if idle >= 30 and not timeline.complete:
+            if stop is not None and stop():
+                return timeline.paths()
             raise IncompleteProfileError("pagination_unconfirmed")
     raise IncompleteProfileError("scroll_limit")
 
 
 def _scroll_profile_until_complete(
-    page: Any, username: str, timeline: ProfileTimeline | None = None
+    page: Any, username: str, timeline: ProfileTimeline | None = None, *,
+    stop: Callable[[], bool] | None = None,
 ) -> list[str]:
     """Scroll a confirmed timeline, or collect grid paths for legacy bulk imports."""
 
     if timeline is not None:
-        return _scroll_profile_timeline(page, timeline)
+        return _scroll_profile_timeline(page, timeline, stop)
 
     max_scrolls = 4000
     checkpoint_size = 3000
@@ -476,13 +511,24 @@ def _extract_caption(page: Any) -> str:
 
 
 def _fetch_post_details(
-    page: Any, media_path: str, timeout_seconds: int, taken_at: int | None = None
+    page: Any, media_path: str, timeout_seconds: int, taken_at: int | None = None,
+    strict: bool = False,
 ) -> Recipe:
-    """Fetch details for a single post or reel by navigating to its page."""
+    """Fetch details for a single post or reel by navigating to its page.
+
+    ``strict`` raises for a missing post or a session challenge instead of
+    returning whatever the error page happens to contain.
+    """
 
     post_url = f"https://www.instagram.com{media_path}"
-    page.goto(post_url, wait_until="domcontentloaded", timeout=timeout_seconds * 1000)
+    response = page.goto(post_url, wait_until="domcontentloaded", timeout=timeout_seconds * 1000)
     time.sleep(2)
+    if strict:
+        if response is not None and response.status >= 400:
+            raise PostUnavailableError(f"Post page returned HTTP {response.status}")
+        current_url = page.url.lower()
+        if "/accounts/login" in current_url or "/challenge/" in current_url:
+            raise SessionChallengeError("Instagram redirected to a login or challenge page")
 
     if taken_at is not None:
         # The profile timeline already confirmed this publication time; the
@@ -623,6 +669,68 @@ def fetch_post_by_url_browser(
             browser.close()
 
 
+def _observe_timeline(
+    page: Any, timeline: ProfileTimeline, progress: Callable[[int], None] | None
+) -> None:
+    """Feed every response from ``page`` to the timeline before any navigation happens."""
+
+    def observe(response: Any) -> None:
+        timeline.observe(response)
+        if progress is not None:
+            progress(len(timeline.posts))
+
+    page.on("response", observe)
+
+
+def _authenticated_profile_page(
+    browser: Any,
+    username: str,
+    login_user: str,
+    login_pass: str,
+    browser_session: Path,
+    timeout_seconds: int,
+    timeline: ProfileTimeline | None,
+    progress: Callable[[int], None] | None,
+) -> tuple[Any, Any, ProfileTimeline | None]:
+    """Sign in if needed and leave one page on the target profile.
+
+    The observer is attached before the first navigation, so the page that verifies
+    access also delivers the first timeline page. A re-login starts a new page and a
+    new timeline, so responses from the stale, unauthenticated page never count.
+    """
+
+    crawl_context = _new_context(browser, browser_session, block_media=True)
+    page = crawl_context.new_page()
+    if timeline is not None:
+        _observe_timeline(page, timeline, progress)
+
+    authenticated = False
+    if browser_session.exists() and _context_has_session(crawl_context):
+        authenticated = _verify_profile_access(page, username, timeout_seconds)
+        if authenticated:
+            print(f"Reused browser session from {browser_session}")
+
+    if not authenticated:
+        crawl_context.close()
+        crawl_context = _new_context(browser, None, block_media=True)
+        page = crawl_context.new_page()
+        if timeline is not None:
+            timeline = ProfileTimeline()
+            _observe_timeline(page, timeline, progress)
+        _login_instagram(page, login_user, login_pass, timeout_seconds)
+        authenticated = _context_has_session(crawl_context) and _verify_profile_access(
+            page, username, timeout_seconds
+        )
+        if not authenticated:
+            raise RuntimeError(
+                "Instagram browser login failed. Credentials may be rejected or a verification challenge is required."
+            )
+        browser_session.parent.mkdir(parents=True, exist_ok=True)
+        crawl_context.storage_state(path=str(browser_session))
+        print(f"Saved browser session to {browser_session}")
+    return crawl_context, page, timeline
+
+
 def fetch_posts_browser(
     username: str,
     limit: int = 0,
@@ -651,42 +759,14 @@ def fetch_posts_browser(
 
     with playwright.sync_playwright() as playwright_driver:
         browser = playwright_driver.chromium.launch(headless=headless)
-        crawl_context = _new_context(browser, browser_session, block_media=True)
-        page = crawl_context.new_page()
-
+        crawl_context: Any | None = None
         detail_context: Any | None = None
         try:
-            authenticated = False
-            if browser_session.exists() and _context_has_session(crawl_context):
-                authenticated = _verify_profile_access(page, username, timeout_seconds)
-                if authenticated:
-                    print(f"Reused browser session from {browser_session}")
-
-            if not authenticated:
-                crawl_context.close()
-                crawl_context = _new_context(browser, None, block_media=True)
-                page = crawl_context.new_page()
-                _login_instagram(page, login_user, login_pass, timeout_seconds)
-                authenticated = _context_has_session(crawl_context) and _verify_profile_access(
-                    page, username, timeout_seconds
-                )
-                if not authenticated:
-                    raise RuntimeError(
-                        "Instagram browser login failed. Credentials may be rejected or a verification challenge is required."
-                    )
-                browser_session.parent.mkdir(parents=True, exist_ok=True)
-                crawl_context.storage_state(path=str(browser_session))
-                print(f"Saved browser session to {browser_session}")
-
             timeline = ProfileTimeline() if feed_position_from_end > 0 else None
-            if timeline is not None:
-                def observe(response: Any) -> None:
-                    timeline.observe(response)
-                    if progress is not None:
-                        progress(len(timeline.posts))
-
-                page.on("response", observe)
-            _open_profile(page, username, timeout_seconds)
+            crawl_context, page, timeline = _authenticated_profile_page(
+                browser, username, login_user, login_pass, browser_session,
+                timeout_seconds, timeline, progress,
+            )
 
             print("Scrolling to load posts...")
             media_paths = _scroll_profile_until_complete(page, username, timeline)
@@ -738,7 +818,8 @@ def fetch_posts_browser(
                     )
                 )
                 print(f"  [{index}] Fetched media {media_path}")
-                time.sleep(0.6)
+                if index < len(media_paths):
+                    time.sleep(0.6)
 
             if not recipes:
                 raise RuntimeError(f"Failed to extract post details from profile {username}.")
@@ -748,5 +829,154 @@ def fetch_posts_browser(
         finally:
             if detail_context is not None:
                 detail_context.close()
+            if crawl_context is not None:
+                crawl_context.close()
+            browser.close()
+
+
+def import_unseen_browser(
+    username: str,
+    *,
+    login_user: str,
+    login_pass: str,
+    session_file: str,
+    seen_shortcodes: set[str],
+    max_posts: int,
+    synced_through: int | None,
+    on_recipe: Callable[[Recipe], None],
+    detail_delay_seconds: float,
+    deadline: float | None,
+    progress: Callable[[int], None] | None = None,
+    headless: bool = True,
+    timeout_seconds: int = 30,
+) -> BatchResult:
+    """Import up to ``max_posts`` unseen posts, oldest first, as each one is fetched.
+
+    The profile scan stops early only when ``synced_through`` proves that the rest of
+    the timeline is already known. Otherwise it runs to the end of the profile.
+    """
+
+    if not login_user:
+        raise ValueError("Browser scraping requires INSTAGRAM_USERNAME or login_user.")
+    if not login_pass:
+        raise ValueError("Browser scraping requires INSTAGRAM_PASSWORD.")
+    if max_posts < 1:
+        raise ValueError("max_posts must be at least 1.")
+
+    if progress is not None:
+        progress(0)
+    playwright = _load_playwright()
+    browser_session = _browser_session_path(session_file)
+
+    with playwright.sync_playwright() as playwright_driver:
+        browser = playwright_driver.chromium.launch(headless=headless)
+        crawl_context: Any | None = None
+        detail_context: Any | None = None
+        try:
+            crawl_context, page, scanned = _authenticated_profile_page(
+                browser, username, login_user, login_pass, browser_session,
+                timeout_seconds, ProfileTimeline(), progress,
+            )
+            # The helper returns the timeline it was given, which is never None here.
+            assert scanned is not None
+            timeline = scanned
+
+            def reached_sync_point() -> bool:
+                return (
+                    synced_through is not None
+                    and sync_point_consistent(timeline, synced_through, seen_shortcodes)
+                    and sync_point_reached(timeline, synced_through)
+                )
+
+            scan_started = time.monotonic()
+            _scroll_profile_until_complete(
+                page, username, timeline,
+                stop=reached_sync_point if synced_through is not None else None,
+            )
+            scan_s = time.monotonic() - scan_started
+            if progress is not None:
+                progress(len(timeline.posts))
+
+            scan_complete = timeline.complete
+            if synced_through is None:
+                scan_mode = "full"
+            elif not scan_complete:
+                scan_mode = "sync_point"
+            elif sync_point_consistent(timeline, synced_through, seen_shortcodes):
+                scan_mode = "full"
+            else:
+                scan_mode = "inconsistent"
+
+            # Oldest first: the timeline is newest-first, so reverse it.
+            unseen = [
+                media_path for media_path in reversed(timeline.paths())
+                if _shortcode_from_media_path(media_path) not in seen_shortcodes
+            ]
+            batch = unseen[:max_posts]
+            known_timestamps = {path: taken_at for taken_at, path in timeline.posts.values()}
+            newest = max((taken_at for taken_at, _ in timeline.posts.values()), default=None)
+
+            crawl_context.storage_state(path=str(browser_session))
             crawl_context.close()
+
+            imported = 0
+            skipped = 0
+            skipped_oldest: int | None = None
+            stopped_early = False
+            stopped_for_time = False
+            detail_started = time.monotonic()
+            if batch:
+                detail_context = _new_context(browser, browser_session, block_media=False)
+                detail_page = detail_context.new_page()
+                for position, media_path in enumerate(batch):
+                    # The budget covers the scan too, but every run attempts at least one post,
+                    # so a slow scan still makes progress. Later posts wait for the budget.
+                    attempted = imported + skipped
+                    if deadline is not None and attempted > 0 and time.monotonic() >= deadline:
+                        stopped_early = True
+                        stopped_for_time = True
+                        break
+                    taken_at = known_timestamps.get(media_path)
+                    try:
+                        recipe = _fetch_post_details(
+                            detail_page, media_path, timeout_seconds, taken_at, strict=True,
+                        )
+                    except PostUnavailableError:
+                        skipped += 1
+                        if taken_at is not None:
+                            skipped_oldest = (
+                                taken_at if skipped_oldest is None else min(skipped_oldest, taken_at)
+                            )
+                    except SessionChallengeError:
+                        stopped_early = True
+                        break
+                    else:
+                        on_recipe(recipe)
+                        imported += 1
+                    if position + 1 < len(batch):
+                        time.sleep(detail_delay_seconds * random.uniform(0.7, 1.3))
+            detail_s = time.monotonic() - detail_started
+
+            remaining = len(unseen) - imported - skipped
+            print(
+                f"Batch: scan={scan_mode} pages={timeline.pages} "
+                f"timeline_posts={len(timeline.posts)} unseen={len(unseen)} "
+                f"imported={imported} remaining={remaining} "
+                f"scan_s={scan_s:.1f} detail_s={detail_s:.1f}"
+            )
+            return BatchResult(
+                imported=imported,
+                remaining=remaining,
+                scan_mode=scan_mode,
+                scan_complete=scan_complete,
+                newest_taken_at=newest,
+                stopped_early=stopped_early,
+                skipped_oldest_taken_at=skipped_oldest,
+                stopped_for_time=stopped_for_time,
+            )
+        finally:
+            if detail_context is not None:
+                detail_context.close()
+            if crawl_context is not None:
+                crawl_context.close()
             browser.close()

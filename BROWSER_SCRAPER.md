@@ -139,3 +139,60 @@ pagination, or a scroll-limit timeout still abort selection without importing
 a candidate from an incomplete scan. The 3,000-item cutoff is removed. Ordinary
 bulk imports retain their grid collection path; the strict timeline selection
 applies when `feed_position_from_end > 0`.
+
+## Importing all new posts
+
+The application's **Import new posts** button runs a bounded batch over the same
+timeline. Up to 50 unseen posts are imported per run (`--max-posts`), oldest first,
+and each is committed as soon as it is fetched. Posts that are not imported in the
+run are reported as remaining.
+
+Scanning stops early only when a saved sync point proves the rest of the timeline is
+already known:
+
+- **Stop rule.** The latest accepted timeline page must hold more than three posts
+  with `taken_at` at or before the sync point, and its last valid entry must be one of
+  them. Instagram pins at most three posts to the top of page 1. Pinned posts are old
+  and out of order, so they never reach the sync point by themselves.
+- **Consistency guard.** Every observed post at or before the sync point must already
+  be in the seen set, which includes hidden posts. If one is missing, the stop rule is
+  disabled for the run and the scan continues to `has_next_page: false`. The run
+  then imports that post as a normal full scan.
+- **Weekly full scan.** A full scan is forced when the last complete scan is more than
+  7 days old.
+- **Only live posts.** Only posts seen in the current run are fetched.
+
+The sync point is saved only after a run that imported every unseen post it found.
+A run that hit the cap, a time budget, or a session challenge saves nothing. A stalled
+scan, or one that hits the step limit, raises as before and imports nothing.
+
+A skipped post (see below) is not imported, so the saved sync point stays strictly
+below the oldest skipped post. Later runs then still see it as new and try it again.
+The sync point never moves backwards when the newest post is deleted, except when a
+skipped post requires the lower cap.
+
+Each post is opened with a strict check. HTTP 404 or another error status skips that
+post; it is not imported and is not counted as remaining. A redirect to a login or
+challenge page stops the batch, and the posts already imported are kept. A photo that
+cannot be stored is reported without any post identifier, and the batch continues.
+Detail pages are visited with a jittered pause of about `request_delay_seconds` between
+posts, and never after the last one.
+
+The time budget (25 minutes by default, no limit with `--time-budget-seconds 0`)
+covers the whole run, including the profile scan. The scan is never cut short, since a
+partial scan must not count as complete. Every run attempts at least one post, even when
+the scan has used up the budget, so each click makes progress. After that first attempt,
+the budget is checked before each post. A run that stops with posts remaining does not
+save the sync point.
+
+When the batch finishes, the job prints one summary line to stdout:
+
+```
+Batch: scan=<full|sync_point|inconsistent> pages=<n> timeline_posts=<n> unseen=<n> imported=<n> remaining=<n> scan_s=<x> detail_s=<y>
+```
+
+The job's exit status is 0 when it imported something, 3 when nothing is left to
+import, 5 when the time budget ran out before anything was imported and posts remain
+(for example, the only attempted post was unavailable; shown as "time limit ran out" in
+the page), 1 for any other run that imported nothing
+but left posts (for example a session challenge), and 4 when the scan was incomplete.

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import io
+import re
 import subprocess
 import threading
 
@@ -10,6 +11,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from cookbook import import_service, post_import_job, server
+from cookbook.browser_scraper import BatchResult
 from cookbook.database import Base
 from cookbook.models import Post, Recipe
 from cookbook.post_repository import (
@@ -18,6 +20,11 @@ from cookbook.post_repository import (
     mark_not_recipe,
 )
 from cookbook.recipe_photo_repository import insert_recipe_photo, load_recipe_photo
+
+
+def batch(imported=0, remaining=0):
+    return BatchResult(imported=imported, remaining=remaining, scan_mode='full',
+                       scan_complete=True, newest_taken_at=None, stopped_early=False)
 
 
 def test_import_selects_one_unseen_post_and_preserves_existing_data(tmp_path, monkeypatch, capsys):
@@ -35,17 +42,20 @@ def test_import_selects_one_unseen_post_and_preserves_existing_data(tmp_path, mo
     cached = []
     def fetch(username, **kwargs):
         calls.append(kwargs)
-        return [recipe('next')]
-    monkeypatch.setattr(post_import_job, 'fetch_posts_browser', fetch)
+        if len(calls) == 1:
+            kwargs['on_recipe'](recipe('next'))
+            return batch(imported=1)
+        return batch()
+    monkeypatch.setattr(post_import_job, 'import_unseen_browser', fetch)
     monkeypatch.setattr(post_import_job, 'store_missing_photos', lambda factory, recipes: cached.append(recipes))
     monkeypatch.setattr(post_import_job, 'load_dotenv', lambda *args: None)
     assert post_import_job.import_next_post(tmp_path, factory) == 1
     assert calls[0]['seen_shortcodes'] == {'hidden', 'known'}
-    assert calls[0]['feed_position_from_end'] == 1
-    assert calls[0]['limit'] == 1 and calls[0]['headless'] is True
+    assert calls[0]['max_posts'] == 1 and calls[0]['headless'] is True
+    assert calls[0]['synced_through'] is None
     assert {item.id for item in load_recipes(factory, False)} == {'known', 'next'}
     assert len(cached) == 1
-    assert capsys.readouterr().err == f'{import_service.RESULT_PREFIX}next\n'
+    assert capsys.readouterr().err == f'{import_service.RESULT_PREFIX}next\n{import_service.IMPORTED_PREFIX}1\n'
     assert post_import_job.import_next_post(tmp_path, factory) == 0
     assert len(cached) == 1
     assert capsys.readouterr().err == ""
@@ -55,7 +65,8 @@ def test_import_selects_one_unseen_post_and_preserves_existing_data(tmp_path, mo
 @pytest.mark.parametrize('code,status', [(0, 'succeeded'), (3, 'empty'), (1, 'failed'), (4, 'failed')])
 def test_worker_outcomes_do_not_expose_scraper_output(tmp_path, monkeypatch, code, status):
     refreshed = []
-    monkeypatch.setattr(import_service, 'run_scraper', lambda root, progress: (code, '', ''))
+    monkeypatch.setattr(import_service, 'run_scraper',
+                        lambda root, progress, on_imported: (code, '', '', int(code == 0), 0))
     service = import_service.ImportService(tmp_path, lambda: refreshed.append(True))
     service._run()
     assert service.status()['status'] == status
@@ -67,7 +78,7 @@ def test_worker_rejects_overlapping_requests_and_allows_retry(tmp_path, monkeypa
     def run(*args, **kwargs):
         entered.set()
         release.wait(3)
-        return 3, '', ''
+        return 3, '', '', 0, 0
     monkeypatch.setattr(import_service, 'run_scraper', run)
     service = import_service.ImportService(tmp_path, lambda: None)
     assert service.start()
@@ -147,7 +158,7 @@ def test_failed_import_logs_the_scraper_output_and_shows_only_the_safe_reason(tm
         "Traceback ... password=hunter2 ...\n"
         f"{import_service.REASON_PREFIX}pagination_unconfirmed\n"
     )
-    monkeypatch.setattr(import_service, 'run_scraper', lambda root, progress: (4, errors, ''))
+    monkeypatch.setattr(import_service, 'run_scraper', lambda root, progress, on_imported: (4, errors, '', 0, 0))
     service = import_service.ImportService(tmp_path, lambda: None)
     service._run()
 
@@ -160,7 +171,7 @@ def test_failed_import_logs_the_scraper_output_and_shows_only_the_safe_reason(tm
 
 
 def test_unknown_reason_from_the_job_is_not_passed_to_the_page(tmp_path, monkeypatch):
-    monkeypatch.setattr(import_service, 'run_scraper', lambda root, progress: (4, f"{import_service.REASON_PREFIX}password=hunter2\n", ""))
+    monkeypatch.setattr(import_service, 'run_scraper', lambda root, progress, on_imported: (4, f"{import_service.REASON_PREFIX}password=hunter2\n", '', 0, 0))
     service = import_service.ImportService(tmp_path, lambda: None)
     service._run()
     assert service.status()['reason_code'] == '' and 'hunter2' not in str(service.status())
@@ -168,7 +179,7 @@ def test_unknown_reason_from_the_job_is_not_passed_to_the_page(tmp_path, monkeyp
 
 def test_every_status_carries_a_code_the_page_can_localize(tmp_path, monkeypatch):
     def run(code, errors=''):
-        monkeypatch.setattr(import_service, 'run_scraper', lambda root, progress: (code, errors, ''))
+        monkeypatch.setattr(import_service, 'run_scraper', lambda root, progress, on_imported: (code, errors, '', 0, 0))
         service = import_service.ImportService(tmp_path, lambda: None)
         service._run()
         return service.status()['code']
@@ -178,7 +189,7 @@ def test_every_status_carries_a_code_the_page_can_localize(tmp_path, monkeypatch
 
 
 def test_failed_import_without_a_reason_keeps_the_generic_message(tmp_path, monkeypatch, capsys):
-    monkeypatch.setattr(import_service, 'run_scraper', lambda root, progress: (1, 'Traceback: boom', ''))
+    monkeypatch.setattr(import_service, 'run_scraper', lambda root, progress, on_imported: (1, 'Traceback: boom', '', 0, 0))
     service = import_service.ImportService(tmp_path, lambda: None)
     service._run()
 
@@ -187,9 +198,9 @@ def test_failed_import_without_a_reason_keeps_the_generic_message(tmp_path, monk
 
 
 def test_job_reports_why_the_scan_was_incomplete(tmp_path, monkeypatch, capsys):
-    def incomplete(root, factory):
+    def incomplete(root, factory, **kwargs):
         raise post_import_job.IncompleteProfileError('pagination_incomplete')
-    monkeypatch.setattr(post_import_job, 'import_next_post', incomplete)
+    monkeypatch.setattr(post_import_job, 'import_new_posts', incomplete)
     monkeypatch.setattr(post_import_job, 'create_session_factory', lambda: None)
     monkeypatch.setattr(post_import_job, 'load_dotenv', lambda *args: None)
     monkeypatch.setattr('sys.argv', ['job', '--directory', str(tmp_path)])
@@ -210,7 +221,7 @@ def test_run_scraper_returns_the_job_stderr(tmp_path, monkeypatch):
         def wait(self, timeout=None): return 4
     monkeypatch.setattr(import_service.subprocess, 'Popen', lambda command, **kwargs: Process())
 
-    assert import_service.run_scraper(tmp_path) == (4, 'reason text', '')
+    assert import_service.run_scraper(tmp_path) == (4, 'reason text', '', 0, 0)
 
 
 def test_import_post_by_url_scrapes_and_stores_recipe(tmp_path, monkeypatch):
@@ -428,9 +439,10 @@ def test_import_next_post_fills_override_from_caption(tmp_path, monkeypatch):
         return item
 
     def fetch(username, **kwargs):
-        return [recipe_with_caption("new_recipe")]
+        kwargs["on_recipe"](recipe_with_caption("new_recipe"))
+        return batch(imported=1)
 
-    monkeypatch.setattr(post_import_job, "fetch_posts_browser", fetch)
+    monkeypatch.setattr(post_import_job, "import_unseen_browser", fetch)
     monkeypatch.setattr(post_import_job, "store_missing_photos", lambda factory, recipes: None)
     monkeypatch.setattr(post_import_job, "load_dotenv", lambda *args: None)
 
@@ -463,13 +475,14 @@ def test_import_next_post_caption_error_does_not_fail_import(tmp_path, monkeypat
         return item
 
     def fetch(username, **kwargs):
-        return [recipe("test_recipe")]
+        kwargs["on_recipe"](recipe("test_recipe"))
+        return batch(imported=1)
 
     # Mock populate_recipe_from_caption to raise an exception
     def raise_error(*args, **kwargs):
         raise Exception("Simulated parsing error")
 
-    monkeypatch.setattr(post_import_job, "fetch_posts_browser", fetch)
+    monkeypatch.setattr(post_import_job, "import_unseen_browser", fetch)
     monkeypatch.setattr(post_import_job, "store_missing_photos", lambda factory, recipes: None)
     monkeypatch.setattr(post_import_job, "load_dotenv", lambda *args: None)
     monkeypatch.setattr(post_import_job, "populate_recipe_from_caption", raise_error)
@@ -518,12 +531,12 @@ def test_progress_streams_before_worker_exit_and_rejects_private_output(tmp_path
 
 def test_reviewed_count_is_retained_at_completion_and_reset_for_each_job(tmp_path, monkeypatch):
     entered, release = threading.Event(), threading.Event()
-    def run(root, progress):
+    def run(root, progress, on_imported):
         progress(24)
         progress(12)
         entered.set()
         release.wait(3)
-        return 3, '', ''
+        return 3, '', '', 0, 0
     monkeypatch.setattr(import_service, 'run_scraper', run)
     service = import_service.ImportService(tmp_path, lambda: None)
     assert service.status()['reviewed_posts'] == 0
@@ -592,7 +605,7 @@ def test_result_marker_is_validated_and_survives_diagnostic_tail(tmp_path, monke
     script = f"import sys; print('IMPORT-RESULT: {marker}', file=sys.stderr); print('x' * 9000, file=sys.stderr)"
     monkeypatch.setattr(import_service.subprocess, 'Popen',
                         lambda command, **kwargs: real_popen([sys.executable, '-c', script], **kwargs))
-    code, errors, recipe_id = import_service.run_scraper(tmp_path)
+    code, errors, recipe_id, _, _ = import_service.run_scraper(tmp_path)
     assert code == 0
     assert len(errors) <= import_service._LOG_TAIL
     assert recipe_id == (marker if marker == "actual_Post-1" else "")
@@ -600,10 +613,85 @@ def test_result_marker_is_validated_and_survives_diagnostic_tail(tmp_path, monke
 
 @pytest.mark.parametrize("code", [0, 1, 3, 4])
 def test_imported_identity_only_available_after_success_and_reset(tmp_path, monkeypatch, code):
-    monkeypatch.setattr(import_service, 'run_scraper', lambda *args: (code, '', 'actual_Post-1'))
+    monkeypatch.setattr(import_service, 'run_scraper', lambda *args: (code, '', 'actual_Post-1', int(code == 0), 0))
     service = import_service.ImportService(tmp_path, lambda: None)
     service._run()
     assert service.status()['imported_recipe_id'] == ('actual_Post-1' if code == 0 else '')
     monkeypatch.setattr(import_service.threading, 'Thread', lambda **kwargs: type('Thread', (), {'start': lambda self: None})())
     assert service.start()
     assert service.status()['imported_recipe_id'] == ''
+
+
+def test_job_counts_are_parsed_from_stderr_and_reported_to_the_caller(tmp_path, monkeypatch):
+    import sys
+    real_popen = subprocess.Popen
+    script = (
+        "import sys\n"
+        "print('IMPORT-IMPORTED: 2', file=sys.stderr, flush=True)\n"
+        "print('IMPORT-RESULT: abc', file=sys.stderr, flush=True)\n"
+        "print('IMPORT-REMAINING: 5', file=sys.stderr, flush=True)\n"
+        "print('IMPORT-IMPORTED: password=private', file=sys.stderr, flush=True)\n"
+    )
+    monkeypatch.setattr(import_service.subprocess, 'Popen',
+                        lambda command, **kwargs: real_popen([sys.executable, '-c', script], **kwargs))
+    seen = []
+    assert import_service.run_scraper(tmp_path, None, seen.append) == (
+        0, 'IMPORT-IMPORTED: password=private\n', 'abc', 2, 5,
+    )
+    assert seen == [2]
+
+
+@pytest.mark.parametrize('imported,recipe_id', [(1, 'only_post'), (2, '')])
+def test_recipe_is_opened_only_for_a_single_imported_post(tmp_path, monkeypatch, imported, recipe_id):
+    monkeypatch.setattr(import_service, 'run_scraper', lambda *args: (0, '', 'only_post', imported, 0))
+    service = import_service.ImportService(tmp_path, lambda: None)
+    service._run()
+    assert service.status()['imported_recipe_id'] == recipe_id
+
+
+def test_more_remaining_is_a_success_that_reports_the_backlog(tmp_path, monkeypatch):
+    refreshed = []
+    monkeypatch.setattr(import_service, 'run_scraper', lambda *args: (0, '', 'x', 2, 3))
+    service = import_service.ImportService(tmp_path, lambda: refreshed.append(True))
+    service._run()
+    status = service.status()
+    assert (status['status'], status['code']) == ('succeeded', 'more_remaining')
+    assert (status['imported_posts'], status['remaining_posts']) == (2, 3)
+    assert status['imported_recipe_id'] == ''
+    assert refreshed == [True]
+
+
+@pytest.mark.parametrize('outcome', ['succeeded', 'more_remaining', 'empty', 'incomplete', 'failed', 'time_budget', 'timeout'])
+def test_every_outcome_writes_one_finish_line_without_scraper_text(tmp_path, monkeypatch, capsys, outcome):
+    secret = 'password=hunter2 Traceback'
+    if outcome == 'timeout':
+        def run(*args):
+            raise subprocess.TimeoutExpired(secret, 1800)
+    else:
+        code, imported, remaining = {
+            'succeeded': (0, 1, 0), 'more_remaining': (0, 1, 4), 'empty': (3, 0, 0),
+            'incomplete': (4, 0, 0), 'failed': (1, 0, 0), 'time_budget': (5, 0, 3),
+        }[outcome]
+        def run(*args):
+            return code, f"{import_service.REASON_PREFIX}pagination_unconfirmed\n{secret}\n", '', imported, remaining
+    monkeypatch.setattr(import_service, 'run_scraper', run)
+    service = import_service.ImportService(tmp_path, lambda: None)
+    service._run()
+    assert service.status()['code'] == outcome
+    lines = [line for line in capsys.readouterr().err.splitlines() if line.startswith('Import job finished:')]
+    assert len(lines) == 1
+    assert re.fullmatch(rf'Import job finished: code={outcome} seconds=\d+\.\d imported=\d+', lines[0])
+    assert 'hunter2' not in lines[0] and 'Traceback' not in lines[0]
+
+
+def test_time_budget_stop_gets_its_own_message_and_no_refresh(tmp_path, monkeypatch):
+    refreshed = []
+    monkeypatch.setattr(import_service, 'run_scraper', lambda *args: (5, '', '', 0, 3))
+    service = import_service.ImportService(tmp_path, lambda: refreshed.append(True))
+    service._run()
+    status = service.status()
+    assert (status['status'], status['code']) == ('failed', 'time_budget')
+    assert 'time limit ran out' in status['message']
+    assert 'Check Instagram credentials' not in status['message']
+    assert refreshed == []
+    assert status['remaining_posts'] == 0

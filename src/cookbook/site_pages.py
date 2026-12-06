@@ -147,6 +147,7 @@ _IMPORT_POST_SCRIPT = r"""
         const status = document.getElementById("import-status");
         const progress = document.getElementById("import-progress");
         const count = document.getElementById("import-count");
+        const imported = document.getElementById("import-imported");
         if (!location.protocol.startsWith("http")) {
           controls.hidden = true;
           return;
@@ -154,15 +155,18 @@ _IMPORT_POST_SCRIPT = r"""
         let timer;
         let wasRunning = false;
         let reloadScheduled = false;
-        const showProgress = (reviewed = 0) => {
+        const safeCount = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
+        const showProgress = (reviewed = 0, importedCount = 0) => {
           progress.hidden = false;
-          count.textContent = @@import_reviewed@@.replace("{count}", Number.isSafeInteger(reviewed) && reviewed >= 0 ? reviewed : 0);
+          count.textContent = @@import_reviewed@@.replace("{count}", safeCount(reviewed));
+          imported.textContent = @@import_imported@@.replace("{count}", safeCount(importedCount));
           status.textContent = "";
         };
         const messages = {
           running: @@import_running@@,
           succeeded: "",
           empty: @@import_empty@@,
+          time_budget: @@import_time_budget@@,
           failed: @@import_failed@@,
           timeout: @@import_timeout@@,
           error: @@import_error@@,
@@ -174,6 +178,9 @@ _IMPORT_POST_SCRIPT = r"""
           feed_end_not_found: @@import_reason_feed_end_not_found@@,
         };
         const describe = (result) => {
+          if (result.code === "more_remaining") {
+            return @@import_more_remaining@@.replace("{count}", safeCount(result.imported_posts));
+          }
           if (result.code === "incomplete") {
             const reason = reasons[result.reason_code];
             return reason
@@ -188,7 +195,7 @@ _IMPORT_POST_SCRIPT = r"""
           button.disabled = result.status === "running";
           button.setAttribute("aria-busy", String(button.disabled));
           progress.hidden = !button.disabled;
-          if (button.disabled) showProgress(result.reviewed_posts);
+          if (button.disabled) showProgress(result.reviewed_posts, result.imported_posts);
           else status.textContent = describe(result);
           if (result.status === "running") wasRunning = true;
           if (result.status === "succeeded" && wasRunning && !reloadScheduled) {
@@ -528,7 +535,7 @@ def render_html(
         <div class="header-actions">
           <button id="add-recipe" type="button">{t.html('add_recipe')}</button>
           <div id="import-controls">
-            <button id="import-post" type="button" disabled aria-label="{t.html('import_next_post')}">{t.html('import_next_post')}</button>
+            <button id="import-post" type="button" disabled aria-label="{t.html('import_new_posts')}">{t.html('import_new_posts')}</button>
           </div>
         </div>
       </div>
@@ -539,6 +546,7 @@ def render_html(
             <path d="M20 4a16 16 0 0 1 16 16" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" />
           </svg>
           <span id="import-count">{t.html('import_reviewed').replace('{count}', '0')}</span>
+          <span id="import-imported">{t.html('import_imported').replace('{count}', '0')}</span>
         </div>
         <p id="import-status" role="status" aria-live="polite"></p>
       </div>

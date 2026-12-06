@@ -32,9 +32,9 @@ files are retained. Refresh open browser tabs after an application upgrade.
 
 ## Fetch new posts
 
-In the hosted cookbook, click **ייבוא הפוסט הבא מהסוף** beside Add recipe to
-import one unseen post from the feed end. Wait for completion, then click
-**Refresh cookbook**. This uses the application's scraper directly, without AI.
+In the hosted cookbook, click **ייבוא פוסטים חדשים** (Import new posts) beside Add
+recipe to import up to 50 unseen posts, oldest first. If posts remain, click again
+to continue. Wait for completion, then click **Refresh cookbook**. This uses the application's scraper directly, without AI.
 The commands below remain available for bulk or manual imports.
 
 

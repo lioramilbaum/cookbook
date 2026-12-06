@@ -8,7 +8,11 @@ from cookbook.browser_scraper import (
     _scroll_profile_until_complete,
     _select_unseen_media_paths,
 )
-from cookbook.profile_timeline import ProfileTimeline
+from cookbook.profile_timeline import (
+    ProfileTimeline,
+    sync_point_consistent,
+    sync_point_reached,
+)
 
 
 def payload(nodes, more):
@@ -137,3 +141,41 @@ def test_stalled_scan_on_structural_weirdness_raises_unconfirmed():
 
     with pytest.raises(IncompleteProfileError, match="did not confirm"):
         _scroll_profile_until_complete(FakePage(), "example", timeline)
+
+
+def test_last_page_tracks_only_accepted_non_empty_timeline_pages():
+    timeline = ProfileTimeline()
+    timeline.consume(payload([{'code': 'first', 'taken_at': 3}, {'code': 'second', 'taken_at': 2}], True))
+    assert (timeline.last_page, timeline.pages) == (['first', 'second'], 1)
+    # Error pages, unrelated feeds and empty pages must not move the latest page.
+    timeline.consume({'data': {'unrelated_feed': {'edges': [{'node': {'code': 'x', 'taken_at': 1}}]}}})
+    timeline.consume(payload([], False))
+    timeline.consume({'data': {ProfileTimeline.connection_key: {'edges': [], 'page_info': None}}})
+    assert (timeline.last_page, timeline.pages) == (['first', 'second'], 1)
+
+
+def test_sync_point_needs_more_than_the_pinned_slots_ending_on_a_synced_post():
+    timeline = ProfileTimeline()
+    timeline.consume(payload([{'code': f'old{i}', 'taken_at': i + 1} for i in range(4)] + [
+        {'code': 'new', 'taken_at': 50}], True))
+    assert not sync_point_reached(timeline, 10)
+
+    timeline = ProfileTimeline()
+    timeline.consume(payload([{'code': 'new', 'taken_at': 50}] + [
+        {'code': f'old{i}', 'taken_at': i + 1} for i in range(4)], True))
+    assert sync_point_reached(timeline, 10)
+
+
+def test_three_pinned_old_posts_alone_do_not_reach_the_sync_point():
+    timeline = ProfileTimeline()
+    timeline.consume(payload([{'code': f'pin{i}', 'taken_at': i} for i in range(3)], True))
+    assert not sync_point_reached(timeline, 10)
+
+
+def test_sync_point_consistency_requires_every_observed_old_post_to_be_seen():
+    timeline = ProfileTimeline()
+    timeline.consume(payload([{'code': 'known', 'taken_at': 5}, {'code': 'ghost', 'taken_at': 4},
+                              {'code': 'recent', 'taken_at': 20}], True))
+    assert sync_point_consistent(timeline, 10, {'known', 'ghost'})
+    assert not sync_point_consistent(timeline, 10, {'known'})
+    assert sync_point_consistent(timeline, 3, {'known'})

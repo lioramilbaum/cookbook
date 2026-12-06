@@ -24,7 +24,7 @@ def test_import_button_starts_once_and_refreshes_without_completion_notice(page)
         route.fulfill(content_type='text/html', body=render_html([], 'favicon.svg', locale='en'))
     page.route('http://cookbook.test/index.html', document)
     page.goto('http://cookbook.test/index.html')
-    button = page.get_by_role('button', name='Import next post from the end')
+    button = page.get_by_role('button', name='Import new posts')
     page.wait_for_function("!document.getElementById('import-post').disabled")
     assert calls == ['GET']
     button.click()
@@ -39,7 +39,7 @@ def test_import_button_starts_once_and_refreshes_without_completion_notice(page)
     assert page.locator('#import-status').text_content() == ''
     # Wait for the page to reload after the import succeeds (1000ms timeout + some margin)
     page.wait_for_timeout(1200)
-    button = page.get_by_role('button', name='Import next post from the end')
+    button = page.get_by_role('button', name='Import new posts')
     assert not button.is_disabled()
     assert calls.count('POST') == 1
     assert page.url == 'http://cookbook.test/index.html'
@@ -132,7 +132,7 @@ def test_rejected_import_does_not_reload_for_prior_success(page):
     page.route('http://cookbook.test/index.html', document)
     page.goto('http://cookbook.test/index.html')
     page.wait_for_function("!document.getElementById('import-post').disabled")
-    page.get_by_role('button', name='Import next post from the end').click()
+    page.get_by_role('button', name='Import new posts').click()
     page.wait_for_function("!document.getElementById('import-post').disabled")
     page.wait_for_timeout(1500)
     assert posts == [True]
@@ -173,7 +173,7 @@ def test_success_opens_exact_imported_recipe_after_refresh_once(page, selected):
         # Keep the older URL selection while starting the import behind its dialog.
         page.evaluate("document.getElementById('import-post').click()")
     else:
-        page.get_by_role('button', name='Import next post from the end').click()
+        page.get_by_role('button', name='Import new posts').click()
     page.wait_for_function("document.getElementById('import-count').textContent === 'Posts reviewed: 12'")
     state.update(status='succeeded', code='succeeded', imported_recipe_id='actual_Post-1', message='Ignored completion')
     page.wait_for_function("document.getElementById('recipe-page').open && document.getElementById('recipe-title').value === 'Imported recipe'")
@@ -227,3 +227,45 @@ def test_success_without_available_handoff_still_refreshes_safely(page, recipe_i
     assert len(documents) == 2
     assert not page.locator('#recipe-page').evaluate('dialog => dialog.open')
     assert page.evaluate("sessionStorage.getItem('cookbook-imported-recipe')") is None
+
+
+def test_running_import_shows_the_imported_count(page):
+    state = {'status': 'running', 'code': 'running', 'message': '', 'reason_code': '',
+             'reviewed_posts': 12, 'imported_posts': 3, 'remaining_posts': 0, 'imported_recipe_id': ''}
+    page.route('http://cookbook.test/api/import-post', lambda route: route.fulfill(json=state))
+    page.route('http://cookbook.test/api/recipe-state', lambda route: route.fulfill(
+        json={'revision': 1, 'state': {'overrides': {}, 'custom': []}}))
+    page.route('http://cookbook.test/index.html', lambda route: route.fulfill(
+        content_type='text/html', body=render_html([], 'favicon.svg', locale='en')))
+    page.goto('http://cookbook.test/index.html')
+    page.wait_for_function("document.getElementById('import-imported').textContent === 'Imported: 3'")
+    assert page.locator('#import-progress').is_visible()
+
+
+def test_more_remaining_reports_the_batch_and_the_backlog(page):
+    state = {'status': 'succeeded', 'code': 'more_remaining', 'message': 'English fallback',
+             'reason_code': '', 'reviewed_posts': 0, 'imported_posts': 50, 'remaining_posts': 120,
+             'imported_recipe_id': ''}
+    page.route('http://cookbook.test/api/import-post', lambda route: route.fulfill(json=state))
+    page.route('http://cookbook.test/api/recipe-state', lambda route: route.fulfill(
+        json={'revision': 1, 'state': {'overrides': {}, 'custom': []}}))
+    page.route('http://cookbook.test/index.html', lambda route: route.fulfill(
+        content_type='text/html', body=render_html([], 'favicon.svg', locale='en')))
+    page.goto('http://cookbook.test/index.html')
+    page.wait_for_function(
+        "document.getElementById('import-status').textContent === "
+        "'Imported 50 posts. More remain; click again to continue.'")
+
+
+def test_time_budget_stop_shows_its_own_message(page):
+    state = {'status': 'failed', 'code': 'time_budget', 'message': 'English fallback', 'reason_code': '',
+             'reviewed_posts': 0, 'imported_posts': 0, 'remaining_posts': 40, 'imported_recipe_id': ''}
+    page.route('http://cookbook.test/api/import-post', lambda route: route.fulfill(json=state))
+    page.route('http://cookbook.test/api/recipe-state', lambda route: route.fulfill(
+        json={'revision': 1, 'state': {'overrides': {}, 'custom': []}}))
+    page.route('http://cookbook.test/index.html', lambda route: route.fulfill(
+        content_type='text/html', body=render_html([], 'favicon.svg', locale='en')))
+    page.goto('http://cookbook.test/index.html')
+    page.wait_for_function(
+        "document.getElementById('import-status').textContent === "
+        "'Stopped before importing any post because the time limit ran out. Posts remain; click again to continue.'")
