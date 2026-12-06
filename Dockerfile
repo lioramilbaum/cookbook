@@ -5,8 +5,7 @@ ENV PYTHONUNBUFFERED=1 \
 
 WORKDIR /app
 COPY . .
-RUN pip install --no-cache-dir . \
-    && python -m playwright install --with-deps chromium
+RUN pip install --no-cache-dir .
 
 WORKDIR /data
 EXPOSE 8765

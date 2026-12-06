@@ -8,6 +8,7 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from .i18n import DEFAULT_LOCALE, Translator
+from .import_reasons import REASONS
 from .models import Recipe
 
 # Stored as a recipe's type when none is chosen. It is data, not a UI string, so it
@@ -147,6 +148,7 @@ _IMPORT_POST_SCRIPT = r"""
         const status = document.getElementById("import-status");
         const progress = document.getElementById("import-progress");
         const count = document.getElementById("import-count");
+        const importedCount = document.getElementById("import-imported");
         if (!location.protocol.startsWith("http")) {
           controls.hidden = true;
           return;
@@ -154,10 +156,20 @@ _IMPORT_POST_SCRIPT = r"""
         let timer;
         let wasRunning = false;
         let reloadScheduled = false;
-        const showProgress = (reviewed = 0) => {
+        const safeCount = (value) => (Number.isSafeInteger(value) && value >= 0 ? value : 0);
+        const showProgress = (reviewed = 0, total = 0, imported = 0, waitSeconds = 0) => {
           progress.hidden = false;
-          count.textContent = @@import_reviewed@@.replace("{count}", Number.isSafeInteger(reviewed) && reviewed >= 0 ? reviewed : 0);
-          status.textContent = "";
+          // The total is read once, before later pages can show more posts, so never show reviewed > total.
+          const shownTotal = safeCount(total) > 0 ? Math.max(safeCount(total), safeCount(reviewed)) : 0;
+          const reviewedText = shownTotal > 0
+            ? @@import_reviewed_of@@.replace("{count}", safeCount(reviewed)).replace("{total}", shownTotal)
+            : @@import_reviewed@@.replace("{count}", safeCount(reviewed));
+          count.textContent = reviewedText;
+          importedCount.hidden = safeCount(imported) === 0;
+          importedCount.textContent = @@import_imported@@.replace("{count}", safeCount(imported));
+          status.textContent = safeCount(waitSeconds) > 0
+            ? @@import_waiting@@.replace("{minutes}", String(Math.ceil(waitSeconds / 60)))
+            : "";
         };
         const messages = {
           running: @@import_running@@,
@@ -167,20 +179,22 @@ _IMPORT_POST_SCRIPT = r"""
           timeout: @@import_timeout@@,
           error: @@import_error@@,
         };
-        const reasons = {
-          pagination_incomplete: @@import_reason_pagination_incomplete@@,
-          pagination_unconfirmed: @@import_reason_pagination_unconfirmed@@,
-          scroll_limit: @@import_reason_scroll_limit@@,
-          feed_end_not_found: @@import_reason_feed_end_not_found@@,
-        };
+        // One entry per reason code the job can send, built on the server from REASONS.
+        const reasons = @@import_reasons@@;
         const describe = (result) => {
+          let text;
           if (result.code === "incomplete") {
             const reason = reasons[result.reason_code];
-            return reason
+            text = reason
               ? @@import_incomplete_reason@@.replace("{reason}", reason)
               : @@import_incomplete@@;
+          } else {
+            text = messages[result.code] ?? result.message;
           }
-          return messages[result.code] ?? result.message;
+          const imported = safeCount(result.imported_posts);
+          return result.status === "failed" && imported > 0
+            ? `${text} ${@@import_imported@@.replace("{count}", imported)}`
+            : text;
         };
         const show = (result) => {
           if (!["idle", "running", "succeeded", "empty", "failed"].includes(result.status)) throw new Error();
@@ -188,8 +202,11 @@ _IMPORT_POST_SCRIPT = r"""
           button.disabled = result.status === "running";
           button.setAttribute("aria-busy", String(button.disabled));
           progress.hidden = !button.disabled;
-          if (button.disabled) showProgress(result.reviewed_posts);
-          else status.textContent = describe(result);
+          if (button.disabled) {
+            showProgress(result.reviewed_posts, result.total_posts, result.imported_posts, result.wait_seconds);
+          } else {
+            status.textContent = describe(result);
+          }
           if (result.status === "running") wasRunning = true;
           if (result.status === "succeeded" && wasRunning && !reloadScheduled) {
             reloadScheduled = true;
@@ -231,6 +248,13 @@ _IMPORT_POST_SCRIPT = r"""
         check();
       })();
 """
+
+
+def _import_reasons_js(translator: Translator) -> str:
+    """The reason-code to text map for the import script, so it cannot drift from REASONS."""
+
+    reasons = {code: translator.text(f"import_reason_{code}") for code in REASONS}
+    return json.dumps(reasons, ensure_ascii=False).replace("</", "<\\/")
 
 
 def render_html(
@@ -528,7 +552,7 @@ def render_html(
         <div class="header-actions">
           <button id="add-recipe" type="button">{t.html('add_recipe')}</button>
           <div id="import-controls">
-            <button id="import-post" type="button" disabled aria-label="{t.html('import_next_post')}">{t.html('import_next_post')}</button>
+            <button id="import-post" type="button" disabled aria-label="{t.html('import_new_posts')}">{t.html('import_new_posts')}</button>
           </div>
         </div>
       </div>
@@ -539,6 +563,7 @@ def render_html(
             <path d="M20 4a16 16 0 0 1 16 16" fill="none" stroke="currentColor" stroke-width="4" stroke-linecap="round" />
           </svg>
           <span id="import-count">{t.html('import_reviewed').replace('{count}', '0')}</span>
+          <span id="import-imported" hidden></span>
         </div>
         <p id="import-status" role="status" aria-live="polite"></p>
       </div>
@@ -1171,11 +1196,18 @@ def render_html(
           revision = data.stateRevision;
           return data.parsed || {{}};
         }};
+        const importFailureText = async (resp) => {{
+          const body = await resp.json().catch(() => ({{}}));
+          return resp.status === 503 && body.code === "rate_limited"
+            ? {t.js('reimport_source_rate_limited')}
+            : {t.js('reimport_source_failed')};
+        }};
         const resolveInstagramSource = async () => {{
           const url = safeLink(sourceUrlInput.value.trim());
           if (!/instagram\\.com\\/(p|reels?)\\//.test(url)) {{ resolvedInstagram = null; return null; }}
           if (resolvedInstagram?.url === url) return resolvedInstagram.data;
           const requestedUrl = url;
+          let failure = {t.js('reimport_source_failed')};
           saveStatus.textContent = {t.js('reimport_source_loading')};
           try {{
             const resp = await fetch("/api/import-instagram-url", {{
@@ -1183,7 +1215,7 @@ def render_html(
               headers: {{ "Content-Type": "application/json" }},
               body: JSON.stringify({{ url }}),
             }});
-            if (!resp.ok) throw new Error();
+            if (!resp.ok) {{ failure = await importFailureText(resp); throw new Error(); }}
             const data = await resp.json();
             if (safeLink(sourceUrlInput.value.trim()) !== requestedUrl) return null;
             const parsed = await adoptImportedFields(data);
@@ -1202,7 +1234,7 @@ def render_html(
           }} catch {{
             if (safeLink(sourceUrlInput.value.trim()) === requestedUrl) {{
               resolvedInstagram = null;
-              saveStatus.textContent = {t.js('reimport_source_failed')};
+              saveStatus.textContent = failure;
             }}
             return null;
           }}
@@ -1382,6 +1414,7 @@ def render_html(
           const url = sourceUrlInput.value.trim();
           if (!url) return;
           reimportButton.disabled = true;
+          let failure = {t.js('reimport_source_failed')};
           saveStatus.textContent = {t.js('reimport_source_loading')};
           try {{
             const id = idInput.value;
@@ -1395,7 +1428,7 @@ def render_html(
               headers: {{ "Content-Type": "application/json" }},
               body: JSON.stringify(body),
             }});
-            if (!resp.ok) throw new Error();
+            if (!resp.ok) {{ failure = await importFailureText(resp); throw new Error(); }}
             const data = await resp.json();
             const parsed = await adoptImportedFields(data);
             const existingRecipe = id ? recipeFromCard(grid.querySelector(`[data-recipe-id="${{CSS.escape(id)}}"]`)) : {{}};
@@ -1405,13 +1438,13 @@ def render_html(
             save(saveStatus);
             location.reload();
           }} catch {{
-            saveStatus.textContent = {t.js('reimport_source_failed')};
+            saveStatus.textContent = failure;
             reimportButton.disabled = false;
           }}
         }});
       }})();
     </script>
-    <script>{t.fill(_IMPORT_POST_SCRIPT)}</script>
+    <script>{t.fill(_IMPORT_POST_SCRIPT.replace('@@import_reasons@@', _import_reasons_js(t)))}</script>
   </body>
 </html>
 """

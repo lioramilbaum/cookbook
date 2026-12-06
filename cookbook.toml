@@ -1,13 +1,5 @@
 # cspell:words lizapanelim
 username = "lizapanelim"
-limit = 9
 reverse = true
-login_user = "lmilbaum"
-session_file = ".instagram.session"
 env_file = ".env"
-request_delay_seconds = 3.0
-max_fetch_attempts = 4
-retry_wait_seconds = 300
-use_browser = true
-ignore_cached_posts = false
-feed_position_from_end = 0
+request_delay_seconds = 1.0

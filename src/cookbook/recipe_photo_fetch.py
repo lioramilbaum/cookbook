@@ -16,7 +16,11 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from .models import Recipe
 from .post_repository import load_recipes
-from .recipe_photo_repository import insert_recipe_photo, photo_ids, replace_recipe_photo
+from .recipe_photo_repository import (
+    insert_recipe_photo,
+    photo_ids,
+    replace_recipe_photo,
+)
 from .recipe_state_repository import override_image_urls
 
 PHOTO_CONTENT_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
@@ -45,27 +49,16 @@ def _fetch(url: str) -> bytes | None:
 
 
 def download_photo(recipe: Recipe) -> tuple[bytes, str] | None:
-    """Fetch a recipe's photo, trying Instagram's media endpoints if its URL has expired."""
+    """Fetch a recipe's photo from its stored image URL; ``None`` if there is none or it fails."""
 
     image_url = recipe.image_url.strip()
-    suffix = Path(urlsplit(image_url).path).suffix.lower()
-    content_type = PHOTO_CONTENT_TYPES.get(suffix, "image/jpeg")
-    candidate_urls = [image_url] if image_url.startswith("http") else []
-    if recipe.post is not None:
-        path_type = "reel" if recipe.post.is_video else "p"
-        candidate_urls += [
-            f"https://www.instagram.com/{path_type}/{recipe.post.shortcode}/media/?size=l",
-            f"https://www.instagram.com/{path_type}/{recipe.post.shortcode}/media/?size=m",
-        ]
-    for candidate_url in candidate_urls:
-        content = _fetch(candidate_url)
-        if content:
-            return content, content_type
-    return None
+    if not image_url.startswith("http"):
+        return None
+    return download_image_url(image_url)
 
 
 def download_image_url(url: str) -> tuple[bytes, str] | None:
-    """Fetch one image URL without any Instagram fallback."""
+    """Fetch one image URL."""
 
     suffix = Path(urlsplit(url).path).suffix.lower()
     content_type = PHOTO_CONTENT_TYPES.get(suffix, "image/jpeg")
@@ -79,15 +72,7 @@ def store_missing_photos(factory: sessionmaker[Session], recipes: Iterable[Recip
     stored = photo_ids(factory)
     count = 0
     for recipe in recipes:
-        if recipe.id in stored:
-            continue
-        photo_bytes = getattr(recipe, "_photo_bytes", None)
-        if photo_bytes is not None:
-            photo_ct = getattr(recipe, "_photo_content_type", "image/jpeg")
-            if insert_recipe_photo(factory, recipe.id, photo_ct, photo_bytes):
-                count += 1
-            continue
-        if not recipe.image_url.strip().startswith("http") and recipe.post is None:
+        if recipe.id in stored or not recipe.image_url.strip().startswith("http"):
             continue
         photo = download_photo(recipe)
         if photo is not None and insert_recipe_photo(factory, recipe.id, photo[1], photo[0]):

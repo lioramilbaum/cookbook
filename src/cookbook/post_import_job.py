@@ -1,36 +1,60 @@
-"""Import one unseen post from the feed end, directly through the scraper."""
+"""Import new posts from the configured Instagram profile through Meta's Graph API."""
+
 from __future__ import annotations
 
 import argparse
-import os
-import re as _re
+import re
 import sys
+import time
+from collections.abc import Callable
 from pathlib import Path
+from typing import NamedTuple
 
 from dotenv import load_dotenv
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, sessionmaker
 
-from .browser_scraper import IncompleteProfileError, fetch_post_by_url_browser, fetch_posts_browser
-from .config import load_config, resolve_from
-
-_INSTAGRAM_MEDIA_RE = _re.compile(r"instagram\.com(/(?:p|reels?)/[A-Za-z0-9_-]+)")
+from .config import load_config, read_api_token, resolve_from
 from .database import create_session_factory, session_scope
-from .import_service import PROGRESS_PREFIX, REASON_PREFIX, RESULT_PREFIX
+from .import_service import (
+    IMPORTED_PREFIX,
+    PROGRESS_PREFIX,
+    REASON_PREFIX,
+    RESULT_PREFIX,
+    TOTAL_PREFIX,
+    WAIT_PREFIX,
+)
+from .instagram_api import (
+    GraphClient,
+    InstagramApiError,
+    MediaItem,
+    ProfilePage,
+    Transport,
+)
 from .models import Post, Recipe
-from .post_repository import insert_missing_recipes
+from .post_repository import classify_source, insert_missing_recipes
 from .recipe_photo_fetch import download_photo, store_missing_photos
 from .recipe_photo_repository import replace_recipe_photo
 
+# A post opened from a URL: the segment is the one Instagram uses on the page (reels are normalized).
+_INSTAGRAM_POST_RE = re.compile(r"instagram\.com/(p|reels?|tv)/([A-Za-z0-9_-]{1,64})")
+_TYPENAMES = {"IMAGE": "GraphImage", "VIDEO": "GraphVideo", "CAROUSEL_ALBUM": "GraphSidecar"}
 
-def _promote_instagram_attrs(recipe: Recipe) -> None:
-    """Copy transient scraper attrs to the persistent source/source_name columns."""
-    source = getattr(recipe, "_instagram_username", "")
-    source_name = getattr(recipe, "_instagram_display_name", "")
-    if source:
-        recipe.source = source
-    if source_name:
-        recipe.source_name = source_name
+
+class ImportRun(NamedTuple):
+    """What one run did. ``stopped`` is a reason code from ``REASONS``, or empty."""
+
+    imported: int
+    reviewed: int
+    total: int
+    skipped: int
+    photos_missing: int
+    stopped: str
+
+
+def _report_line(line: str) -> None:
+    print(line, file=sys.stderr, flush=True)
 
 
 def populate_recipe_from_caption(
@@ -52,102 +76,186 @@ def populate_recipe_from_caption(
     return fill_recipe_override(factory, recipe_id, fields)
 
 
-def import_next_post(root: Path, factory: sessionmaker[Session]) -> int:
-    """Skip every stored post, including hidden posts, and import one candidate."""
-    config = load_config(root / "cookbook.toml")
-    load_dotenv(resolve_from(root, config.env_file))
+def _recipe_from_media(item: MediaItem, page: ProfilePage) -> Recipe:
+    """Map one API post onto a recipe and its post row (nothing is written here)."""
+
+    post = Post(
+        shortcode=item.shortcode,
+        url=f"https://www.instagram.com/{item.segment}/{item.shortcode}/",
+        typename=_TYPENAMES.get(item.media_type, "GraphImage"),
+        is_video=item.is_video,
+        is_recipe=True,
+    )
+    return Recipe(
+        id=item.shortcode,
+        image_url=item.picture_url,
+        caption=item.caption,
+        timestamp_utc=item.timestamp_utc,
+        source=page.username,
+        source_name=page.name,
+        added_via="instagram",
+        post=post,
+    )
+
+
+def _store_post(factory: sessionmaker[Session], recipe: Recipe) -> None:
+    """Insert a post's recipe, or refresh the stored one. The title is never changed."""
+
+    post = recipe.post
+    if post is None:
+        raise ValueError("A recipe to store must carry its post.")
+    recipe.source = classify_source(recipe)
+    with session_scope(factory) as session:
+        stored_post = session.get(Post, post.shortcode)
+        existing = session.get(Recipe, recipe.id)
+        if existing is None:
+            if stored_post is not None:
+                # A hidden post keeps its row; only the recipe comes back.
+                recipe.post = None
+            session.add(recipe)
+        else:
+            existing.image_url = recipe.image_url
+            existing.caption = recipe.caption
+            existing.timestamp_utc = recipe.timestamp_utc
+            existing.source = recipe.source
+            existing.source_name = recipe.source_name
+            existing.added_via = "instagram"
+        if stored_post is None:
+            if existing is not None:
+                session.add(post)
+        else:
+            stored_post.url = post.url
+            stored_post.typename = post.typename
+            stored_post.is_video = post.is_video
+            stored_post.is_recipe = True
+
+
+def _find_profile_post(
+    client: GraphClient, username: str, shortcode: str
+) -> tuple[MediaItem, ProfilePage] | None:
+    """Page through the profile, newest first, until the shortcode is found."""
+
+    for page in client.profile_pages(client.own_account_id(), username):
+        for item in page.items:
+            if item.shortcode == shortcode:
+                return item, page
+    return None
+
+
+def import_new_posts(
+    config_path: Path,
+    factory: sessionmaker[Session],
+    *,
+    transport: Transport | None = None,
+    sleep: Callable[[float], None] | None = None,
+    report: Callable[[str], None] = _report_line,
+) -> ImportRun:
+    """Import every post of the configured profile that is not stored yet.
+
+    Each post is committed on its own, so a stop loses at most the post in progress.
+    Never raises ``InstagramApiError``: the reason is returned in ``stopped``.
+    """
+
+    pause = sleep if sleep is not None else time.sleep
+    config = load_config(config_path)
+    token = read_api_token(resolve_from(config_path.parent, config.env_file))
+    client = GraphClient(
+        token,
+        transport=transport,
+        sleep=pause,
+        on_wait=lambda seconds: report(f"{WAIT_PREFIX}{seconds}"),
+        report=report,
+    )
     with factory() as session:
         seen = set(session.scalars(select(Post.shortcode)))
-    recipes = fetch_posts_browser(
-        config.username, limit=1, headless=True,
-        login_user=config.login_user or os.getenv("INSTAGRAM_USERNAME", "").strip(),
-        login_pass=os.getenv("INSTAGRAM_PASSWORD", "").strip(),
-        session_file=str(resolve_from(root, config.session_file)),
-        seen_shortcodes=seen, feed_position_from_end=1,
-        progress=lambda count: print(f"{PROGRESS_PREFIX}{count}", file=sys.stderr, flush=True),
-    )
-    recipes = [
-        recipe for recipe in recipes if recipe.post is not None and recipe.post.shortcode not in seen
-    ][:1]
-    if not recipes:
-        return 0
-    # Capture IDs before session operations expire mapped attrs
-    ids = [r.id for r in recipes]
-    for recipe in recipes:
-        _promote_instagram_attrs(recipe)
-    imported = insert_missing_recipes(factory, recipes)
-    store_missing_photos(factory, recipes)
-    if imported > 0:
-        for recipe_id in ids:
-            try:
-                populate_recipe_from_caption(factory, recipe_id)
-            except Exception as error:
-                print(
-                    f"Caption parsing skipped for {recipe_id}: {type(error).__name__}",
-                    file=sys.stderr,
-                )
-        if _re.fullmatch(r"[A-Za-z0-9_-]{1,64}", ids[0]):
-            print(f"{RESULT_PREFIX}{ids[0]}", file=sys.stderr, flush=True)
-    return imported
+
+    imported = reviewed = skipped = photos_missing = total = downloads = 0
+    stopped = ""
+    try:
+        account_id = client.own_account_id()
+        for page in client.profile_pages(account_id, config.username):
+            total = page.total
+            report(f"{TOTAL_PREFIX}{total}")
+            for item in page.items:
+                reviewed += 1
+                report(f"{PROGRESS_PREFIX}{reviewed}")
+                if item.shortcode in seen:
+                    continue
+                # Marked seen before saving, so a repeat in a later page is skipped too.
+                seen.add(item.shortcode)
+                recipe = _recipe_from_media(item, page)
+                try:
+                    if not insert_missing_recipes(factory, [recipe]):
+                        continue
+                except IntegrityError:
+                    # A concurrent URL import stored it first.
+                    continue
+                imported += 1
+                report(f"{IMPORTED_PREFIX}{imported}")
+                report(f"{RESULT_PREFIX}{item.shortcode}")
+
+                if recipe.image_url.startswith("http"):
+                    if downloads:
+                        pause(config.request_delay_seconds)
+                    downloads += 1
+                try:
+                    stored = store_missing_photos(factory, [recipe])
+                except Exception as error:  # noqa: BLE001 - a photo never fails the import.
+                    report(f"Photo storage skipped: {type(error).__name__}")
+                    stored = 0
+                if not stored:
+                    photos_missing += 1
+
+                try:
+                    populate_recipe_from_caption(factory, item.shortcode)
+                except Exception as error:  # noqa: BLE001 - a caption never fails the import.
+                    report(f"Caption parsing skipped: {type(error).__name__}")
+            reviewed += page.skipped
+            skipped += page.skipped
+    except InstagramApiError as error:
+        report(f"Instagram API stopped: {error.diagnostic()}")
+        stopped = error.reason
+    finally:
+        # Every run ends with this line, whatever the outcome.
+        report(client.usage_line())
+    return ImportRun(imported, reviewed, total, skipped, photos_missing, stopped)
 
 
 def import_post_by_url(
-    root: Path, factory: sessionmaker[Session], url: str
+    root: Path,
+    factory: sessionmaker[Session],
+    url: str,
+    *,
+    transport: Transport | None = None,
 ) -> tuple[str, str, str, str] | None:
-    """Scrape a specific Instagram post URL and store it in the database.
+    """Store one post of the configured profile, found by paging, and return its fields.
 
-    Returns ``(shortcode, instagram_username, display_name, image_url)`` on success, or
-    None if the URL is not a recognised Instagram post/reel path, the browser
-    session is missing, or scraping fails.  Both ``instagram_username`` and
-    ``display_name`` are empty strings when they could not be extracted.
+    Returns ``(shortcode, source, source_name, image_url)``, or ``None`` when the URL is
+    not an Instagram post or the post is not in the configured profile. Raises
+    ``InstagramApiError`` on API failure; this runs in the HTTP thread, so it never waits.
     """
 
-    match = _INSTAGRAM_MEDIA_RE.search(url)
-    if not match:
+    match = _INSTAGRAM_POST_RE.search(url)
+    if match is None:
         return None
-    media_path = match.group(1).replace("/reels/", "/reel/").rstrip("/") + "/"
+    shortcode = match[2]
 
     config = load_config(root / "cookbook.toml")
-    load_dotenv(resolve_from(root, config.env_file))
-    session_file = str(resolve_from(root, config.session_file))
-
-    recipe = fetch_post_by_url_browser(media_path, session_file=session_file)
-    if recipe is None:
+    token = read_api_token(resolve_from(root, config.env_file))
+    client = GraphClient(token, transport=transport, patient=False)
+    found = _find_profile_post(client, config.username, shortcode)
+    if found is None:
         return None
+    item, page = found
 
-    # Capture before session operations expire mapped attrs.
-    _promote_instagram_attrs(recipe)
-    shortcode = recipe.id
-    source = recipe.source if getattr(recipe, "_instagram_username", "") else ""
-    source_name = recipe.source_name if getattr(recipe, "_instagram_display_name", "") else ""
-    image_url = recipe.image_url
-    inserted = insert_missing_recipes(factory, [recipe])
-    if inserted:
-        store_missing_photos(factory, [recipe])
-    else:
-        with session_scope(factory) as session:
-            existing = session.get(Recipe, shortcode)
-            if existing is not None:
-                existing.image_url = recipe.image_url
-                existing.caption = recipe.caption
-                existing.timestamp_utc = recipe.timestamp_utc
-                existing.source = recipe.source
-                existing.source_name = recipe.source_name
-                existing.added_via = "instagram"
-                if existing.post is not None and recipe.post is not None:
-                    existing.post.url = recipe.post.url
-                    existing.post.typename = recipe.post.typename
-                    existing.post.is_video = recipe.post.is_video
-                    existing.post.is_recipe = True
-
-        photo_bytes = getattr(recipe, "_photo_bytes", None)
-        photo_content_type = getattr(recipe, "_photo_content_type", "image/jpeg")
-        if photo_bytes is None:
-            photo = download_photo(recipe)
-            if photo is not None:
-                photo_bytes, photo_content_type = photo
-        if photo_bytes is not None:
-            replace_recipe_photo(factory, shortcode, photo_content_type, photo_bytes)
+    recipe = _recipe_from_media(item, page)
+    # Captured before storing. The source is the one the row is stored with (classify_source),
+    # which the editor keeps as the recipe's source, so it must match the row.
+    source, source_name, image_url = classify_source(recipe), recipe.source_name, recipe.image_url
+    _store_post(factory, recipe)
+    photo = download_photo(recipe)
+    if photo is not None:
+        replace_recipe_photo(factory, shortcode, photo[1], photo[0])
     return shortcode, source, source_name, image_url
 
 
@@ -158,11 +266,14 @@ def main() -> None:
     root = args.directory.resolve()
     load_dotenv(root / ".env")
     try:
-        imported = import_next_post(root, create_session_factory())
-    except IncompleteProfileError as error:
-        print(f"{REASON_PREFIX}{error.code}", file=sys.stderr)
-        raise SystemExit(4) from None
-    raise SystemExit(0 if imported else 3)
+        run = import_new_posts(root / "cookbook.toml", create_session_factory())
+    except Exception as error:  # noqa: BLE001 - print only the type; tracebacks can show captions.
+        print(f"Import job failed: {type(error).__name__}", file=sys.stderr, flush=True)
+        raise SystemExit(1) from None
+    if run.stopped:
+        print(f"{REASON_PREFIX}{run.stopped}", file=sys.stderr, flush=True)
+        raise SystemExit(4)
+    raise SystemExit(0 if run.imported else 3)
 
 
 if __name__ == "__main__":

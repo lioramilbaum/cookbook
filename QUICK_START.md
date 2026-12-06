@@ -32,25 +32,20 @@ files are retained. Refresh open browser tabs after an application upgrade.
 
 ## Fetch new posts
 
-In the hosted cookbook, click **ייבוא הפוסט הבא מהסוף** beside Add recipe to
-import one unseen post from the feed end. Wait for completion, then click
-**Refresh cookbook**. This uses the application's scraper directly, without AI.
-The commands below remain available for bulk or manual imports.
+Set up the Instagram API token in `.env` as described in
+[INSTAGRAM_API.md](INSTAGRAM_API.md). Then, in the hosted cookbook, click
+**ייבוא פוסטים חדשים** beside Add recipe and wait for the page to finish. Posts
+already in the cookbook are skipped.
 
-
-Configure `cookbook.toml` and local Instagram credentials in `.env`.
+From a terminal, the same import runs with:
 
 ```sh
-uv run playwright install chromium
 uv run cookbook --config cookbook.toml
 ```
 
-Set `use_browser = true` to use Playwright directly. Otherwise the importer tries
-the API and falls back to the browser on unauthorized responses. New recipes and
-their photos are saved to the database only; no JSON or HTML files are written. See
-[BROWSER_SCRAPER.md](BROWSER_SCRAPER.md) for scraper setup. View new posts through
-the hosted cookbook to use shared database edits; opening exported HTML through
-`file://` uses browser-only edits.
+New recipes and their photos are saved to the database only; no JSON or HTML files
+are written. View new posts through the hosted cookbook to use shared database edits;
+opening exported HTML through `file://` uses browser-only edits.
 
 ## Verify changes
 

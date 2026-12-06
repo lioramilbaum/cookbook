@@ -263,3 +263,34 @@ def test_new_recipe_resolves_instagram_image_when_source_url_is_entered(page):
     saved = calls["state_puts"][-1]["state"]["overrides"]["NewShortcode"]
     assert saved["imageUrl"] == "https://images.example/new-recipe.jpg"
     assert saved["source"] == "otherchef"
+
+
+def test_rate_limited_instagram_url_shows_the_hourly_limit_and_saves_a_manual_recipe(page):
+    """A rate-limited URL import explains the wait, and the recipe is still saved with its link."""
+    import json
+
+    from cookbook.i18n import LOCALES
+
+    url = "https://www.instagram.com/reels/NewShortcode/"
+    # _open_recipe_page renders the Hebrew page, so the Hebrew text is the one shown.
+    message = LOCALES["he"].strings["reimport_source_rate_limited"]
+    calls = _open_recipe_page(page, [])
+    created = []
+
+    def rate_limited(route):
+        route.fulfill(status=503, json={"error": "Instagram's rate limit is still in effect.", "code": "rate_limited"})
+
+    page.route(f"{BASE}/api/import-instagram-url", rate_limited)
+    page.route(f"{BASE}/api/recipes", lambda route: (
+        created.append(route.request.post_data_json), route.fulfill(status=201, json={"id": "custom-id"})
+    ))
+    page.locator("#close-recipe-page").click()
+    page.locator("#add-recipe").click()
+    page.locator("#recipe-title").fill("New recipe")
+    page.locator("#source-url").fill(url)
+
+    page.wait_for_function("document.getElementById('save-status').textContent === " + json.dumps(message))
+    page.locator("#recipe-form button[type=submit]").click()
+    page.wait_for_timeout(500)
+
+    assert url in json.dumps([calls["state_puts"], created])
