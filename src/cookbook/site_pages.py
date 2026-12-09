@@ -905,6 +905,7 @@ def render_html(
           formTitle.textContent = recipe.id ? {t.js('edit_recipe')} : {t.js('add_recipe_title')}; deleteButton.hidden = !wasAddedManually;
           notRecipeButton.hidden = wasAddedManually || !recipe.sourceUrl || !hosted; saveStatus.textContent = "";
           reimportButton.hidden = !/instagram\\.com\\/(p|reels?)\\//.test(recipe.sourceUrl || "");
+          deleteButton.disabled = false; notRecipeButton.disabled = false; reimportButton.disabled = false;
           if (!inline) {{ dialog.showModal(); titleInput.focus(); }}
         }};
         const noFilterResults = document.getElementById("no-filter-results");
