@@ -3,8 +3,10 @@
 "Import new posts" reads your profile through Meta's official Instagram Graph API
 (Business Discovery). It does not log in to Instagram, use a browser, or read
 Instagram's website. It walks the configured profile newest first, 50 posts per page,
-and imports every post that is not in the cookbook yet. Hidden posts count as already
-seen and are never imported again.
+and imports every post that is not in the cookbook yet. Once the cookbook holds every
+older post, a run stops at the first page of posts it already has (see
+[Early stop](#early-stop)). Hidden posts count as already seen and are never imported
+again.
 
 Menu paths below were written in December 2026 and may change. Check Meta's current
 documentation if a screen looks different.
@@ -57,12 +59,48 @@ To revoke it, do one of the following in Meta's business settings:
 4. For each post not already in the cookbook: saves it, then downloads its photo and
    fills the recipe fields from the caption.
 5. Saves each post as it goes, so a stop loses at most the post in progress. The next
-   run continues where this one stopped.
+   run imports whatever is still missing; after a stop that saved a new post, it walks
+   the whole profile once more (see [Early stop](#early-stop)).
 
-The page shows "Posts reviewed: n of total" and "Imported: n". Photos are downloaded
+The page shows "Posts reviewed: n of total" and "Imported: n". After an early stop,
+"reviewed" is lower than the total; that is normal. Photos are downloaded
 about one per second. A first run over about 1,700 posts took about 1 h 51 min on one
-profile (see [Observed](#observed-on-one-profile-december-2026)). A repeat run only reads
-the profile and took about 2 minutes.
+profile (see [Observed](#observed-on-one-profile-december-2026)). Before the early stop
+was added, a repeat run walked the whole profile and took about 2 minutes.
+
+## Early stop
+
+The importer keeps one flag per profile, "backfill complete". It is on when every post of
+the profile older than the newest stored posts is in the cookbook. While it is on, a run
+stops after the first page whose usable posts were all stored before the run started.
+Posts stored during the run do not count, so a run never stops because of its own imports.
+
+- The flag is turned off before the first new post of a run is saved, so an interrupted
+  run that saved a new post leaves it off.
+- It is turned on again only after a run that stopped at a known page, or that reviewed
+  at least as many posts as the total the profile reports. A run that fails does not turn it on.
+- After upgrading, the first run walks the whole profile once, because no flag exists yet.
+  After an interrupted run that saved a new post, the next run walks the whole profile once
+  too, so it finds every missing post. An interrupted run that saved no new post leaves the
+  flag as it was, so the next run can still stop early. Once the flag is on again, a run
+  with nothing new reads one page.
+- Posts that cannot be used (for example, a permalink that is not recognized) neither stop
+  a run nor block the flag. Hidden posts count as stored. A photo or caption that fails
+  does not block the flag either, because the post is stored.
+- Limitations: a post that reappears deep in the profile, for example one that was
+  unarchived, is not found by later runs. Import by URL still finds it. If a run reaches
+  the end of the profile having reviewed fewer posts than the reported total, the flag
+  stays off, and later runs walk the whole profile until one run reviews at least the
+  reported total.
+- Limitation: Instagram can report fewer posts than it returns (see
+  [Observed](#observed-on-one-profile-december-2026)). A walk cut short very near the end
+  can then still count as complete, because the check compares only counts.
+- Limitation: posts imported by URL count as already stored. If a whole page (50 posts) of
+  the newest posts was imported by URL, the next run can stop at that page and miss other
+  new posts further down the profile. Import by URL can still fetch those.
+
+Import by URL saves only that one post. It still searches the profile page by page, and
+it does not change the flag.
 
 Instagram can ask the client to slow down. The run then waits (at most 60 minutes per
 request, up to three times) and the page counts down the wait. The whole job stops after
@@ -91,8 +129,12 @@ These are measurements from one live run. They are not Meta's documented limits.
 - A run that walks the whole profile uses most of the hourly allowance. For up to about
   an hour afterwards, a URL import or "Refresh Instagram source" can fail with the
   rate-limit message, and another run may pause.
-- Every run walks the whole profile: about 36 requests and about 2 minutes for 1,735
-  posts when nothing is new.
+- A run with nothing new reads one page once the early stop applies: about 2 requests.
+  A run that walks the whole profile (after an upgrade, or after an interrupted run that
+  saved a new post; see [Early stop](#early-stop)) makes about 36 requests; on one profile
+  of 1,735 posts with nothing new, it took about 2 minutes.
+- A post that reappears deep in the profile is not found by later runs (see
+  [Early stop](#early-stop)).
 - Meta does not document the allowance per endpoint. It was only observed.
 
 ## Troubleshooting

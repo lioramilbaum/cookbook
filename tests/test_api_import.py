@@ -11,6 +11,8 @@ from urllib.error import URLError
 
 import pytest
 from instagram_fakes import (
+    ACCOUNT_ID,
+    NAME,
     TOKEN,
     USERNAME,
     FakeGraph,
@@ -29,7 +31,11 @@ from cookbook.database import Base, session_scope
 from cookbook.instagram_api import InstagramApiError
 from cookbook.models import Post, Recipe, RecipePhoto, RecipeState
 from cookbook.post_import_job import ImportRun, import_new_posts, import_post_by_url
-from cookbook.post_repository import classify_source
+from cookbook.post_repository import classify_source, mark_not_recipe
+from cookbook.profile_import_repository import (
+    is_backfill_complete,
+    set_backfill_complete,
+)
 from cookbook.recipe_photo_repository import load_recipe_photo, replace_recipe_photo
 from cookbook.recipe_state_repository import load_recipe_state
 
@@ -602,3 +608,247 @@ def test_every_run_ends_with_a_usage_line_even_when_no_request_is_made(root, fac
     assert run.stopped == "token_missing"
     assert lines[-1] == "Instagram API usage: requests=0 app_usage=-/-/- buc_usage=-/-/-"
     assert [line for line in lines if line.startswith("Instagram API usage")] == [lines[-1]]
+
+
+def test_run_with_nothing_new_stops_after_the_first_page(root, factory, fetched):
+    media = [make_item(n) for n in range(1, 108)]
+    _run(root, factory, FakeGraph(media))
+
+    graph = FakeGraph(media)
+    run, _, _ = _run(root, factory, graph)
+
+    assert (run.imported, run.reviewed, run.total) == (0, 50, 107)
+    assert len(graph.requests) == 2  # the account lookup and the first page
+
+
+def test_new_posts_are_imported_and_the_run_stops_at_the_first_known_page(root, factory, fetched):
+    old = [make_item(n) for n in range(1, 108)]
+    _run(root, factory, FakeGraph(old))
+
+    graph = FakeGraph([make_item(108), make_item(109), *old])
+    run, _, _ = _run(root, factory, graph)
+
+    assert run.imported == 2
+    assert len(graph.requests) == 3
+    with factory() as session:
+        assert session.get(Post, "Sc0108") is not None
+        assert session.get(Post, "Sc0109") is not None
+
+
+def test_run_after_an_interrupted_first_import_imports_every_missing_post(root, factory, fetched):
+    # The flag is off from the start here; clearing it is covered by the interrupted incremental run test.
+    media = [make_item(n) for n in range(1, 108)]
+    graph = FakeGraph(media)
+    for _ in range(4):
+        graph.plan(URLError("network down"), when="after(C1)")
+
+    run, _, _ = _run(root, factory, graph)
+
+    assert run.stopped == "unavailable"
+    assert _count(factory, Post) == 50
+    assert is_backfill_complete(factory, USERNAME) is False
+
+    second, _, _ = _run(root, factory, FakeGraph(media))
+    assert second.imported == 57
+
+    third = FakeGraph(media)
+    _run(root, factory, third)
+    assert len(third.requests) == 2
+
+
+def test_run_after_an_interrupted_incremental_run_fills_the_gap(root, factory, fetched):
+    old = [make_item(n) for n in range(1, 108)]
+    _run(root, factory, FakeGraph(old))
+    media = [make_item(n) for n in range(108, 228)] + old
+
+    graph = FakeGraph(media)
+    for _ in range(4):
+        graph.plan(URLError("network down"), when="after(C1)")
+    run, _, _ = _run(root, factory, graph)
+
+    assert run.stopped == "unavailable"
+    assert _count(factory, Post) == 107 + 50
+    assert is_backfill_complete(factory, USERNAME) is False
+
+    second, _, _ = _run(root, factory, FakeGraph(media))
+    assert second.stopped == ""
+    assert second.imported == 70
+    assert _count(factory, Post) == 227
+
+
+def test_crash_while_saving_leaves_the_profile_incomplete(root, factory, fetched, monkeypatch):
+    old = [make_item(n) for n in range(1, 108)]
+    _run(root, factory, FakeGraph(old))
+    assert is_backfill_complete(factory, USERNAME) is True
+
+    def crash(factory_, recipes, *args, **kwargs):
+        raise RuntimeError("synthetic save failure")
+
+    monkeypatch.setattr(post_import_job, "insert_missing_recipes", crash)
+    with pytest.raises(RuntimeError):
+        _run(root, factory, FakeGraph([make_item(108), *old]))
+
+    assert is_backfill_complete(factory, USERNAME) is False
+
+
+def test_hidden_posts_stay_skipped_and_count_as_stored(root, factory, fetched, insert_calls):
+    media = [make_item(n) for n in range(1, 108)]
+    _run(root, factory, FakeGraph(media))
+    assert mark_not_recipe(factory, "Sc0010") is True
+    insert_calls.clear()
+
+    graph = FakeGraph(media)
+    run, _, _ = _run(root, factory, graph)
+
+    assert len(graph.requests) == 2
+    assert insert_calls == []
+    assert run.imported == 0
+    with factory() as session:
+        assert session.get(Post, "Sc0010").is_recipe is False
+        assert session.get(Recipe, "Sc0010") is None
+
+
+def test_existing_database_without_a_marker_walks_once_then_stops_early(root, factory, fetched):
+    media = [make_item(n) for n in range(1, 108)]
+    for n in range(1, 108):
+        _seed_recipe(factory, f"Sc{n:04d}")
+    assert is_backfill_complete(factory, USERNAME) is False
+
+    first = FakeGraph(media)
+    run, _, _ = _run(root, factory, first)
+
+    assert run.imported == 0
+    assert len(first.requests) == 4
+    assert is_backfill_complete(factory, USERNAME) is True
+
+    second = FakeGraph(media)
+    _run(root, factory, second)
+    assert len(second.requests) == 2
+
+
+def test_pinned_old_posts_do_not_hide_new_ones(root, factory, fetched):
+    old = [make_item(n) for n in range(1, 108)]
+    _run(root, factory, FakeGraph(old))
+
+    media = [*old[:5], make_item(108), make_item(109), *old[5:]]
+    run, _, _ = _run(root, factory, FakeGraph(media))
+
+    assert run.imported == 2
+    with factory() as session:
+        assert session.get(Post, "Sc0108") is not None
+        assert session.get(Post, "Sc0109") is not None
+
+
+def test_short_walk_does_not_mark_the_profile_complete(root, factory, fetched):
+    media = [make_item(n) for n in range(1, 108)]
+    graph = FakeGraph(media)
+    # Page 2 comes back without a media block, so the walk ends short of the total.
+    graph.plan(
+        json_response({"business_discovery": {"username": USERNAME, "name": NAME, "media_count": 107},
+                       "id": ACCOUNT_ID}),
+        when="after(C1)",
+    )
+
+    run, _, _ = _run(root, factory, graph)
+
+    assert (run.imported, run.stopped) == (50, "")
+    assert is_backfill_complete(factory, USERNAME) is False
+
+    second, _, _ = _run(root, factory, FakeGraph(media))
+    assert second.imported == 57
+    assert is_backfill_complete(factory, USERNAME) is True
+
+
+def test_last_page_without_any_count_does_not_mark_the_profile_complete(root, factory, fetched):
+    media = [make_item(n) for n in range(1, 108)]
+    graph = FakeGraph(media)
+    # Page 2 has neither media_count nor media, so its total would read as 0.
+    graph.plan(
+        json_response({"business_discovery": {"username": USERNAME, "name": NAME}, "id": ACCOUNT_ID}),
+        when="after(C1)",
+    )
+
+    run, _, _ = _run(root, factory, graph)
+
+    assert (run.imported, run.stopped) == (50, "")
+    assert is_backfill_complete(factory, USERNAME) is False
+
+    second, _, _ = _run(root, factory, FakeGraph(media))
+    assert second.imported == 57
+    assert is_backfill_complete(factory, USERNAME) is True
+
+
+def test_full_walk_with_no_count_on_the_last_page_still_marks_the_profile_complete(root, factory, fetched):
+    media = [make_item(n) for n in range(1, 108)]
+    graph = FakeGraph(media)
+    # The last page keeps its posts but has no media_count; page 1 reported 107, so the walk is complete.
+    graph.plan(
+        json_response({"business_discovery": {"username": USERNAME, "name": NAME,
+                                              "media": {"data": media[100:]}},
+                       "id": ACCOUNT_ID}),
+        when="after(C2)",
+    )
+
+    run, _, _ = _run(root, factory, graph)
+
+    assert (run.imported, run.reviewed, run.stopped) == (107, 107, "")
+    assert is_backfill_complete(factory, USERNAME) is True
+
+
+def test_no_page_reporting_a_media_count_keeps_the_profile_incomplete(root, factory, fetched):
+    media = [make_item(n) for n in range(1, 108)]
+    graph = FakeGraph(media)
+    for when, start in [("media.limit(50){", 0), ("after(C1)", 50), ("after(C2)", 100)]:
+        block: dict[str, object] = {"data": media[start:start + 50]}
+        if start + 50 < len(media):
+            block["paging"] = {"cursors": {"before": "B", "after": f"C{start // 50 + 1}"}}
+        graph.plan(
+            json_response({"business_discovery": {"username": USERNAME, "name": NAME, "media": block},
+                           "id": ACCOUNT_ID}),
+            when=when,
+        )
+
+    run, _, _ = _run(root, factory, graph)
+
+    assert (run.imported, run.reviewed, run.stopped) == (107, 107, "")
+    assert is_backfill_complete(factory, USERNAME) is False
+
+
+def test_unusable_item_does_not_disable_the_early_stop(root, factory, fetched):
+    media = [make_item(n) for n in range(1, 108)]
+    media[4] = make_item(5, permalink="https://example.com/p/Sc0005/")
+    _run(root, factory, FakeGraph(media))
+
+    graph = FakeGraph(media)
+    _run(root, factory, graph)
+
+    assert len(graph.requests) == 2
+
+
+def test_marker_belongs_to_one_profile(root, factory, fetched):
+    media = [make_item(n) for n in range(1, 108)]
+    _run(root, factory, FakeGraph(media))
+    assert is_backfill_complete(factory, USERNAME) is True
+
+    (root / "cookbook.toml").write_text(
+        f'username = "other_profile"\nreverse = true\nenv_file = ".env"\n'
+        f"request_delay_seconds = {_PACING}\n",
+        encoding="utf-8",
+    )
+    graph = FakeGraph(media, username="other_profile")
+    _run(root, factory, graph)
+
+    assert len(graph.requests) == 4
+
+
+@pytest.mark.parametrize("complete", [False, True])
+def test_url_import_saves_only_that_post_and_leaves_the_marker_alone(root, factory, fetched, complete):
+    for n in range(1, 4):
+        _seed_recipe(factory, f"Sc{n:04d}")
+    set_backfill_complete(factory, USERNAME, complete)
+
+    import_post_by_url(root, factory, "https://www.instagram.com/p/Sc0101/",
+                       transport=FakeGraph([make_item(n) for n in range(1, 108)]))
+
+    assert _count(factory, Post) == 4
+    assert is_backfill_complete(factory, USERNAME) is complete

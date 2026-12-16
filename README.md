@@ -10,16 +10,19 @@ header. The importer reads your profile through Meta's official Instagram Graph 
 (Business Discovery). It does not use a browser or log in to Instagram. Setup is in
 [INSTAGRAM_API.md](INSTAGRAM_API.md).
 
-- Every post of the configured profile that is not in the cookbook is imported,
-  newest first. Posts already stored are skipped.
+- Posts of the configured profile that are not in the cookbook are imported, newest
+  first. Posts already stored are skipped. Once every older post is stored, a run stops
+  at the first page of posts it already has, so a run with nothing new is quick.
 - Hidden posts count as already stored and are never imported again.
 - Each post is saved as soon as it is read, so a stop keeps the posts already imported.
-- The page shows "Posts reviewed: n of total" and "Imported: n". When Instagram asks
+- The page shows "Posts reviewed: n of total" and "Imported: n". After an early stop,
+  reviewed is lower than the total; that is normal. When Instagram asks
   the importer to slow down, the page counts down the wait.
 - The server log gets numbers-only lines: `Instagram API waiting: ...` when a wait starts,
   and `Instagram API usage: ...` at the end of every run. See
   [INSTAGRAM_API.md](INSTAGRAM_API.md#log-lines).
-- A run stops after 6 hours at most, and the next click continues.
+- A run stops after 6 hours at most. The next click imports whatever is still missing;
+  after a stop that saved a new post, it walks the whole profile once more.
 - After a run that finishes without a stop and imports exactly one post, the page opens
   that recipe once, after the refresh. Otherwise the cookbook simply refreshes.
 - Pasting an Instagram link into a recipe fills it in only when the post belongs to the
@@ -46,8 +49,13 @@ Measurements from one live run. They are not Meta's documented limits.
 - A run that walks the whole profile uses most of the hourly allowance. For up to about
   an hour afterwards, a URL import or "Refresh Instagram source" can fail with the
   rate-limit message, and another run may pause.
-- Every run walks the whole profile: about 36 requests and about 2 minutes for 1,735
-  posts when nothing is new.
+- A run with nothing new reads one page once the early stop applies: about 2 requests.
+  A run that walks the whole profile (after an upgrade, or after an interrupted run that
+  saved a new post) makes about 36 requests; on one profile of 1,735 posts with nothing
+  new, it took about 2 minutes.
+- A post that reappears deep in the profile, for example one that was unarchived, is not
+  found by later runs. Import by URL still finds it.
+- Import by URL saves only that one post. It still searches the profile page by page.
 - Meta does not document the allowance per endpoint. It was only observed.
 
 ## Recipes I made
