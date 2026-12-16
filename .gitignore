@@ -21,3 +21,4 @@ recipes/assets/
 recipe-state*.json
 .private-backups/
 .postgres-data/
+.DS_Store
