@@ -39,6 +39,7 @@ _FROZEN = {
     "20260927_02_recipe_made_dates.py": "7957968705741a424aa9ae707d818c7bd947507b77397d14cf731301c741516b",
     "20260928_01_simplify_added_via.py": "af7a216c43a856e4e6f0d28f0e6474e45fcabb4b8a2c6b4345abe364b18bc129",
     "20261019_01_recipe_ratings.py": "9543ad239594bc5bcb69f1215aa0f6e5196dca00c55114bc9331f4d5c30ba09b",
+    "20261216_01_profile_imports.py": "15ea9f1edb5141ede8e7dfa9b02b098da2d9dfff4e9b3f5a729489eabc277bfd",
 }
 
 
