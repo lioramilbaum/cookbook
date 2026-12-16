@@ -34,6 +34,7 @@ from .instagram_api import (
 )
 from .models import Post, Recipe
 from .post_repository import classify_source, insert_missing_recipes
+from .profile_import_repository import is_backfill_complete, set_backfill_complete
 from .recipe_photo_fetch import download_photo, store_missing_photos
 from .recipe_photo_repository import replace_recipe_photo
 
@@ -152,6 +153,10 @@ def import_new_posts(
 ) -> ImportRun:
     """Import every post of the configured profile that is not stored yet.
 
+    A run stops early at the first page whose usable posts are all stored, when the
+    profile is marked complete (see ``ProfileImport``). The mark is cleared before the
+    first new post is saved, and set again only after a run that stopped at a known
+    page or reviewed the whole reported total.
     Each post is committed on its own, so a stop loses at most the post in progress.
     Never raises ``InstagramApiError``: the reason is returned in ``stopped``.
     """
@@ -166,15 +171,21 @@ def import_new_posts(
         on_wait=lambda seconds: report(f"{WAIT_PREFIX}{seconds}"),
         report=report,
     )
+    # The snapshot is read before the flag, so a parallel import cannot leave this run
+    # with a half-saved snapshot and a flag that looks valid.
     with factory() as session:
-        seen = set(session.scalars(select(Post.shortcode)))
+        known = frozenset(session.scalars(select(Post.shortcode)))
+    backfilled = marked = is_backfill_complete(factory, config.username)
+    seen = set(known)
+    finished = False
 
-    imported = reviewed = skipped = photos_missing = total = downloads = 0
+    imported = reviewed = skipped = photos_missing = total = downloads = reported_total = 0
     stopped = ""
     try:
         account_id = client.own_account_id()
         for page in client.profile_pages(account_id, config.username):
             total = page.total
+            reported_total = max(reported_total, page.total)
             report(f"{TOTAL_PREFIX}{total}")
             for item in page.items:
                 reviewed += 1
@@ -183,6 +194,10 @@ def import_new_posts(
                     continue
                 # Marked seen before saving, so a repeat in a later page is skipped too.
                 seen.add(item.shortcode)
+                if marked:
+                    # Committed on its own before the first insert, so an interruption finds it off.
+                    set_backfill_complete(factory, config.username, False)
+                    marked = False
                 recipe = _recipe_from_media(item, page)
                 try:
                     if not insert_missing_recipes(factory, [recipe]):
@@ -212,12 +227,23 @@ def import_new_posts(
                     report(f"Caption parsing skipped: {type(error).__name__}")
             reviewed += page.skipped
             skipped += page.skipped
+            # A page with only unusable posts never stops the run.
+            if backfilled and page.items and all(item.shortcode in known for item in page.items):
+                finished = True
+                break
+        else:
+            # The pages also end early when a media or cursor block is missing, so compare counts.
+            # A page may lack media_count, so use the largest total any page reported; with none,
+            # completeness cannot be verified and the flag stays off.
+            finished = 0 < reported_total <= reviewed
     except InstagramApiError as error:
         report(f"Instagram API stopped: {error.diagnostic()}")
         stopped = error.reason
     finally:
         # Every run ends with this line, whatever the outcome.
         report(client.usage_line())
+    if finished and not marked:
+        set_backfill_complete(factory, config.username, True)
     return ImportRun(imported, reviewed, total, skipped, photos_missing, stopped)
 
 

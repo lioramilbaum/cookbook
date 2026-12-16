@@ -168,3 +168,17 @@ class RecipePhoto(Base):
     recipe_id: Mapped[str] = mapped_column(Text, primary_key=True)
     content_type: Mapped[str] = mapped_column(Text)
     data: Mapped[bytes] = mapped_column(LargeBinary)
+
+
+class ProfileImport(Base):
+    """Import state for one Instagram profile, keyed by its username.
+
+    ``backfill_complete`` on means every post of the profile older than the newest
+    stored ones is stored, so an import run may stop at the first page of known posts.
+    It is cleared before any new post is saved, so an interrupted run leaves it off.
+    """
+
+    __tablename__ = "profile_imports"
+
+    username: Mapped[str] = mapped_column(Text, primary_key=True)
+    backfill_complete: Mapped[bool] = mapped_column(Boolean)
