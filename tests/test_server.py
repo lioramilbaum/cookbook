@@ -500,7 +500,7 @@ def test_import_by_url_endpoint_returns_shortcode(tmp_path, monkeypatch) -> None
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine)
     factory = sessionmaker(bind=engine)
-    monkeypatch.setattr(server, "import_post_by_url", lambda root, fac, url: ("Sc0001", "example_source", "Example Profile", "https://images.example/post.jpg"))
+    monkeypatch.setattr(server, "import_post_by_url", lambda root, fac, url, full_search=False: ("Sc0001", "example_source", "Example Profile", "https://images.example/post.jpg"))
     handler_type = server.make_handler(tmp_path, factory)
     handler = object.__new__(handler_type)
     responses: list[Any] = []
@@ -519,7 +519,7 @@ def test_import_by_url_endpoint_validates_request_body(tmp_path, monkeypatch) ->
     """Regression: the endpoint must reject malformed requests with 400."""
     import json
 
-    monkeypatch.setattr(server, "import_post_by_url", lambda root, fac, url: ("shortcode", "", "", ""))
+    monkeypatch.setattr(server, "import_post_by_url", lambda root, fac, url, full_search=False: ("shortcode", "", "", ""))
     handler_type = server.make_handler(tmp_path, None)
     handler = object.__new__(handler_type)
     responses: list[Any] = []
@@ -542,7 +542,7 @@ def test_import_by_url_endpoint_returns_404_when_post_is_not_in_the_profile(tmp_
     """A post outside the configured profile is "not found", so the page saves a manual recipe."""
     import json
 
-    monkeypatch.setattr(server, "import_post_by_url", lambda root, fac, url: None)
+    monkeypatch.setattr(server, "import_post_by_url", lambda root, fac, url, full_search=False: None)
     handler_type = server.make_handler(tmp_path, None)
     handler = object.__new__(handler_type)
     responses: list[Any] = []
@@ -556,6 +556,61 @@ def test_import_by_url_endpoint_returns_404_when_post_is_not_in_the_profile(tmp_
     assert responses.pop() == (404, {"error": "Post not found in the configured Instagram profile"})
 
 
+def _post_import_by_url(tmp_path, monkeypatch, fake, payload: dict) -> list[Any]:
+    """Send one URL import request to the handler and return the replies it sent."""
+    import json
+
+    monkeypatch.setattr(server, "import_post_by_url", fake)
+    handler_type = server.make_handler(tmp_path, None)
+    handler = object.__new__(handler_type)
+    responses: list[Any] = []
+    handler._json_response = lambda code, body: responses.append((code, body))
+
+    body = json.dumps(payload).encode()
+    handler.headers = {"Content-Length": str(len(body)), "Content-Type": "application/json"}
+    handler.rfile = __import__("io").BytesIO(body)
+    handler.path = "/api/import-instagram-url"
+    handler.do_POST()
+    return responses
+
+
+def test_import_by_url_endpoint_accepts_only_a_boolean_full_search(tmp_path, monkeypatch) -> None:
+    url = "https://www.instagram.com/p/Sc0001/"
+    def fake(root, fac, url, full_search=False):
+        raise AssertionError("a request with a non-boolean fullSearch must not reach the job")
+
+    for value in ["true", 1, None]:
+        responses = _post_import_by_url(tmp_path, monkeypatch, fake, {"url": url, "fullSearch": value})
+        assert responses[-1][0] == 400
+
+
+def test_import_by_url_endpoint_passes_full_search_to_the_job(tmp_path, monkeypatch) -> None:
+    url = "https://www.instagram.com/p/Sc0001/"
+    seen: list[bool] = []
+
+    def fake(root, fac, url, full_search=False):
+        seen.append(full_search)
+
+    _post_import_by_url(tmp_path, monkeypatch, fake, {"url": url, "fullSearch": True})
+    _post_import_by_url(tmp_path, monkeypatch, fake, {"url": url})
+
+    assert seen == [True, False]
+
+
+def test_import_by_url_endpoint_reports_an_early_stop_with_its_own_code(tmp_path, monkeypatch) -> None:
+    from cookbook.post_import_job import SearchStoppedEarly
+
+    def stopped(root, fac, url, full_search=False):
+        raise SearchStoppedEarly
+
+    responses = _post_import_by_url(tmp_path, monkeypatch, stopped, {"url": "https://www.instagram.com/p/Sc0001/"})
+
+    assert responses.pop() == (404, {
+        "error": "Post not found among the newest posts of the configured Instagram profile",
+        "code": "search_stopped_early",
+    })
+
+
 def test_import_by_url_endpoint_returns_503_with_a_fixed_reason_when_the_api_fails(tmp_path, monkeypatch) -> None:
     """An API failure returns the fixed reason text and never the token."""
     import json
@@ -564,7 +619,7 @@ def test_import_by_url_endpoint_returns_503_with_a_fixed_reason_when_the_api_fai
     from cookbook.instagram_api import InstagramApiError
     from instagram_fakes import TOKEN
 
-    def failing(root, fac, url):
+    def failing(root, fac, url, full_search=False):
         raise InstagramApiError("token_invalid", http_status=401)
 
     monkeypatch.setattr(server, "import_post_by_url", failing)
@@ -589,7 +644,7 @@ def test_import_by_url_endpoint_hides_unexpected_errors_behind_a_fixed_reply(tmp
 
     sentinel = "SENTINEL-do-not-log-db-detail"
 
-    def broken(root, fac, url):
+    def broken(root, fac, url, full_search=False):
         raise RuntimeError(f"database said {sentinel}")
 
     monkeypatch.setattr(server, "import_post_by_url", broken)
@@ -679,7 +734,7 @@ def test_import_by_url_returns_parsed_fields(tmp_path, monkeypatch):
         )
 
     # Mock import_post_by_url to insert a real recipe with a caption
-    def mock_import_by_url(root, factory, url):
+    def mock_import_by_url(root, factory, url, full_search=False):
         with session_scope(factory) as session:
             recipe = Recipe(
                 id="test_shortcode",
@@ -786,7 +841,7 @@ def test_import_by_url_endpoint_logs_only_numbers_when_the_api_is_rate_limited(t
     from cookbook.import_reasons import REASONS
     from cookbook.instagram_api import InstagramApiError
 
-    def limited(root, fac, url):
+    def limited(root, fac, url, full_search=False):
         raise InstagramApiError("rate_limited", http_status=503, code=4)
 
     monkeypatch.setattr(server, "import_post_by_url", limited)

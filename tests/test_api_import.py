@@ -30,7 +30,12 @@ from cookbook import main as cli
 from cookbook.database import Base, session_scope
 from cookbook.instagram_api import InstagramApiError
 from cookbook.models import Post, Recipe, RecipePhoto, RecipeState
-from cookbook.post_import_job import ImportRun, import_new_posts, import_post_by_url
+from cookbook.post_import_job import (
+    ImportRun,
+    SearchStoppedEarly,
+    import_new_posts,
+    import_post_by_url,
+)
 from cookbook.post_repository import classify_source, mark_not_recipe
 from cookbook.profile_import_repository import (
     is_backfill_complete,
@@ -852,3 +857,138 @@ def test_url_import_saves_only_that_post_and_leaves_the_marker_alone(root, facto
 
     assert _count(factory, Post) == 4
     assert is_backfill_complete(factory, USERNAME) is complete
+
+
+URL = "https://www.instagram.com/p/{}/"
+
+
+def _store_numbers(factory, numbers, *, complete: bool = True) -> None:
+    for n in numbers:
+        _seed_recipe(factory, f"Sc{n:04d}")
+    set_backfill_complete(factory, USERNAME, complete)
+
+
+def test_quick_search_for_an_unknown_link_stops_after_the_first_stored_page(root, factory, fetched):
+    _store_numbers(factory, range(1, 108))
+    graph = FakeGraph([make_item(n) for n in range(1, 108)])
+
+    with pytest.raises(SearchStoppedEarly):
+        import_post_by_url(root, factory, URL.format("Sc9999"), transport=graph)
+
+    assert len(graph.requests) == 2  # the account lookup and the first page
+    assert _count(factory, Post) == 107
+    assert is_backfill_complete(factory, USERNAME) is True
+    assert fetched == []
+
+
+def test_one_unstored_post_on_the_first_page_keeps_the_quick_search_going(root, factory, fetched):
+    _store_numbers(factory, range(2, 108))
+    graph = FakeGraph([make_item(n) for n in range(1, 108)])
+
+    with pytest.raises(SearchStoppedEarly):
+        import_post_by_url(root, factory, URL.format("Sc9999"), transport=graph)
+
+    assert len(graph.requests) == 3
+
+
+def test_flag_off_walks_the_whole_profile_for_an_unknown_link(root, factory, fetched):
+    _store_numbers(factory, range(1, 108), complete=False)
+    graph = FakeGraph([make_item(n) for n in range(1, 108)])
+
+    assert import_post_by_url(root, factory, URL.format("Sc9999"), transport=graph) is None
+    assert len(graph.requests) == 4
+
+
+@pytest.mark.parametrize("kind", ["stored", "hidden", "recipe_only"])
+def test_a_known_link_on_page_three_is_found_with_the_flag_on(root, factory, fetched, kind):
+    for n in range(1, 108):
+        if n != 101:
+            _seed_recipe(factory, f"Sc{n:04d}")
+    if kind == "stored":
+        _seed_recipe(factory, "Sc0101")
+    elif kind == "hidden":
+        _seed_hidden(factory, "Sc0101")
+    else:
+        with session_scope(factory) as session:
+            session.add(Recipe(id="Sc0101", image_url="", caption="", timestamp_utc="2026-12-01T00:00:00+00:00",
+                               title="", source=USERNAME, added_via="instagram"))
+    set_backfill_complete(factory, USERNAME, True)
+    graph = FakeGraph([make_item(n) for n in range(1, 108)])
+
+    result = import_post_by_url(root, factory, URL.format("Sc0101"), transport=graph)
+
+    assert result is not None and result[0] == "Sc0101"
+    assert len(graph.requests) == 4
+
+
+def test_quick_search_misses_a_post_missing_from_storage_and_full_search_imports_only_it(root, factory, fetched):
+    _store_numbers(factory, [n for n in range(1, 108) if n != 101])
+    graph = FakeGraph([make_item(n) for n in range(1, 108)])
+
+    with pytest.raises(SearchStoppedEarly):
+        import_post_by_url(root, factory, URL.format("Sc0101"), transport=graph)
+    result = import_post_by_url(root, factory, URL.format("Sc0101"),
+                                transport=FakeGraph([make_item(n) for n in range(1, 108)]), full_search=True)
+
+    assert result is not None and result[0] == "Sc0101"
+    assert _count(factory, Post) == 107
+    assert is_backfill_complete(factory, USERNAME) is True
+
+
+def test_full_search_for_an_absent_link_walks_everything_and_returns_none(root, factory, fetched):
+    _store_numbers(factory, range(1, 108))
+    graph = FakeGraph([make_item(n) for n in range(1, 108)])
+
+    assert import_post_by_url(root, factory, URL.format("Sc9999"), transport=graph, full_search=True) is None
+    assert len(graph.requests) == 4
+
+
+def test_old_pinned_posts_above_new_ones_do_not_hide_either_new_post(root, factory, fetched):
+    old = [make_item(n) for n in range(1, 108)]
+    _run(root, factory, FakeGraph(old))
+
+    media = [*old[:5], make_item(108), *old[5:54], make_item(109), *old[54:]]
+    # The page-two link goes first: once Sc0108 is stored, page one would hold only stored posts.
+    on_page_two = import_post_by_url(root, factory, URL.format("Sc0109"), transport=FakeGraph(media))
+    on_page_one = import_post_by_url(root, factory, URL.format("Sc0108"), transport=FakeGraph(media))
+
+    assert on_page_two is not None and on_page_two[0] == "Sc0109"
+    assert on_page_one is not None and on_page_one[0] == "Sc0108"
+
+
+def test_a_page_of_only_unusable_posts_does_not_stop_the_quick_search(root, factory, fetched):
+    media = [make_item(n, permalink=f"https://example.com/p/Sc{n:04d}/") for n in range(1, 51)]
+    media += [make_item(n) for n in range(51, 108)]
+    _store_numbers(factory, range(51, 108))
+    graph = FakeGraph(media)
+
+    with pytest.raises(SearchStoppedEarly):
+        import_post_by_url(root, factory, URL.format("Sc9999"), transport=graph)
+
+    assert len(graph.requests) == 3  # the stop waits for page two, the first page with usable posts
+
+
+@pytest.mark.parametrize("outcome", ["found", "early_stop", "not_found", "rate_limited"])
+def test_every_url_search_logs_exactly_one_usage_line_without_token_or_shortcode(root, factory, fetched, outcome):
+    _store_numbers(factory, range(1, 108))
+    graph = FakeGraph([make_item(n) for n in range(1, 108)])
+    link, full_search = {
+        "found": ("Sc0003", False),
+        "early_stop": ("Sc9999", False),
+        "not_found": ("Sc9999", True),
+        "rate_limited": ("Sc0003", False),
+    }[outcome]
+    if outcome == "rate_limited":
+        graph.plan(json_response(error_body(4), 400), when="business_discovery")
+    lines: list[str] = []
+
+    try:
+        import_post_by_url(root, factory, URL.format(link), transport=graph, full_search=full_search,
+                           report=lines.append)
+    except (SearchStoppedEarly, InstagramApiError):
+        pass
+
+    assert len(lines) == 1
+    assert import_service._OPERATOR_LINE_RE.fullmatch(lines[0])
+    assert lines[0].startswith("Instagram API usage: requests=")
+    assert not any(TOKEN in line or link in line for line in lines)

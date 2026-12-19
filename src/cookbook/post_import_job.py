@@ -131,15 +131,41 @@ def _store_post(factory: sessionmaker[Session], recipe: Recipe) -> None:
             stored_post.is_recipe = True
 
 
+class SearchStoppedEarly(Exception):
+    """The post was not found before a page of stored posts; a full search may still find it."""
+
+
+def _all_stored(page: ProfilePage, known: frozenset[str]) -> bool:
+    """Whether the page has usable posts and every one of them was already stored."""
+
+    return bool(page.items) and all(item.shortcode in known for item in page.items)
+
+
+def _stored_posts(factory: sessionmaker[Session], username: str) -> tuple[frozenset[str], bool]:
+    """The stored shortcodes, and whether the profile is marked complete."""
+
+    # The snapshot is read before the flag, so a parallel import cannot leave this run
+    # with a half-saved snapshot and a flag that looks valid.
+    with factory() as session:
+        known = frozenset(session.scalars(select(Post.shortcode)))
+    return known, is_backfill_complete(factory, username)
+
+
 def _find_profile_post(
-    client: GraphClient, username: str, shortcode: str
+    client: GraphClient, username: str, shortcode: str, stop_at: frozenset[str] | None
 ) -> tuple[MediaItem, ProfilePage] | None:
-    """Page through the profile, newest first, until the shortcode is found."""
+    """Page through the profile, newest first, until the shortcode is found.
+
+    With ``stop_at`` set, the search raises ``SearchStoppedEarly`` after a page whose usable
+    posts are all in that set. The link is checked first, so a link on that page is found.
+    """
 
     for page in client.profile_pages(client.own_account_id(), username):
         for item in page.items:
             if item.shortcode == shortcode:
                 return item, page
+        if stop_at is not None and _all_stored(page, stop_at):
+            raise SearchStoppedEarly
     return None
 
 
@@ -171,11 +197,8 @@ def import_new_posts(
         on_wait=lambda seconds: report(f"{WAIT_PREFIX}{seconds}"),
         report=report,
     )
-    # The snapshot is read before the flag, so a parallel import cannot leave this run
-    # with a half-saved snapshot and a flag that looks valid.
-    with factory() as session:
-        known = frozenset(session.scalars(select(Post.shortcode)))
-    backfilled = marked = is_backfill_complete(factory, config.username)
+    known, backfilled = _stored_posts(factory, config.username)
+    marked = backfilled
     seen = set(known)
     finished = False
 
@@ -228,7 +251,7 @@ def import_new_posts(
             reviewed += page.skipped
             skipped += page.skipped
             # A page with only unusable posts never stops the run.
-            if backfilled and page.items and all(item.shortcode in known for item in page.items):
+            if backfilled and _all_stored(page, known):
                 finished = True
                 break
         else:
@@ -253,12 +276,16 @@ def import_post_by_url(
     url: str,
     *,
     transport: Transport | None = None,
+    full_search: bool = False,
+    report: Callable[[str], None] = _report_line,
 ) -> tuple[str, str, str, str] | None:
     """Store one post of the configured profile, found by paging, and return its fields.
 
     Returns ``(shortcode, source, source_name, image_url)``, or ``None`` when the URL is
-    not an Instagram post or the post is not in the configured profile. Raises
-    ``InstagramApiError`` on API failure; this runs in the HTTP thread, so it never waits.
+    not an Instagram post or the post is not in the configured profile. The search stops
+    early (``SearchStoppedEarly``) at a page of stored posts, unless ``full_search`` is set
+    or the post is already stored. Raises ``InstagramApiError`` on API failure; this runs in
+    the HTTP thread, so it never waits. Never changes the profile's complete marker.
     """
 
     match = _INSTAGRAM_POST_RE.search(url)
@@ -269,7 +296,18 @@ def import_post_by_url(
     config = load_config(root / "cookbook.toml")
     token = read_api_token(resolve_from(root, config.env_file))
     client = GraphClient(token, transport=transport, patient=False)
-    found = _find_profile_post(client, config.username, shortcode)
+    stop_at: frozenset[str] | None = None
+    if not full_search:
+        known, complete = _stored_posts(factory, config.username)
+        with factory() as session:
+            has_recipe = session.get(Recipe, shortcode) is not None
+        if complete and shortcode not in known and not has_recipe:
+            stop_at = known
+    try:
+        found = _find_profile_post(client, config.username, shortcode, stop_at)
+    finally:
+        # Every search ends with this line, whatever the outcome.
+        report(client.usage_line())
     if found is None:
         return None
     item, page = found

@@ -610,6 +610,7 @@ def render_html(
         </div>
         <label>{t.html('instructions')} <textarea id="recipe-instructions" maxlength="10000" dir="auto" placeholder="{t.html('instructions_placeholder')}"></textarea></label>
         <p class="save-status" id="save-status" aria-live="polite"></p>
+        <button type="button" id="full-search" class="secondary-button" hidden>{t.html('reimport_source_full_search')}</button>
         <div class="form-actions">
           <div class="danger-actions">
             <button class="danger-button" id="not-recipe" type="button">{t.html('not_recipe')}</button>
@@ -640,6 +641,11 @@ def render_html(
         let resolvedInstagram = null;
         let instagramResolution = null;
         let instagramResolutionTimer = null;
+        let lookedUpUrl = "";
+        let runFullSearch = null;
+        let editorSession = 0;
+        let editorLocked = false;
+        let reloadAfterEditor = false;
         const ingredientsEditorBody = document.getElementById("ingredients-editor-body");
         const instructionsInput = document.getElementById("recipe-instructions");
         const typeInput = document.getElementById("recipe-type");
@@ -718,6 +724,29 @@ def render_html(
         const notRecipeButton = document.getElementById("not-recipe");
         const reimportButton = document.getElementById("reimport-source");
         const saveStatus = document.getElementById("save-status");
+        const fullSearchButton = document.getElementById("full-search");
+        const offerFullSearch = (run) => {{ runFullSearch = run; fullSearchButton.hidden = !run; }};
+        // A Refresh locks the editor that shows its recipe; Cancel stays usable. The popup's notes and prerequisite stay editable.
+        const cancelButton = document.getElementById("cancel-recipe");
+        const refreshing = new Map(); // recipe key -> whether that Refresh is a full search
+        const replacedIds = new Set();
+        const recipeKey = () => idInput.value || `new-${{editorSession}}`;
+        const refreshText = (fullSearch) => fullSearch ? {t.js('reimport_source_full_loading')} : {t.js('reimport_source_loading')};
+        let restoreEditor = () => {{}};
+        const lockEditor = () => {{
+          const controls = [...form.querySelectorAll("button, input, select, textarea")].filter((control) => control !== cancelButton);
+          const earlier = controls.map((control) => control.disabled);
+          controls.forEach((control) => {{ control.disabled = true; }});
+          closeTypeList(); typeList.inert = true;
+          restoreEditor = () => {{ controls.forEach((control, index) => {{ control.disabled = earlier[index]; }}); typeList.inert = false; }};
+          editorLocked = true;
+          cancelButton.focus();
+        }};
+        const unlockEditor = () => {{
+          if (!editorLocked) return;
+          editorLocked = false;
+          restoreEditor();
+        }};
         const selectedRecipeId = new URLSearchParams(window.location.search).get("recipe");
         const baseIds = new Set(baseRecipes.map((recipe) => recipe.id));
         let state;
@@ -896,6 +925,7 @@ def render_html(
         const gridCard = (id) => grid.querySelector(`[data-recipe-id="${{CSS.escape(id)}}"]`);
         const openDialog = () => recipePage.open ? recipePage : dialog;
         const openEditor = (recipe, wasAddedManually, inline = false) => {{
+          editorSession += 1; unlockEditor(); clearTimeout(instagramResolutionTimer); resolvedInstagram = null; instagramResolution = null;
           form.reset(); idInput.value = recipe.id; titleInput.value = recipe.title || ""; typeInput.value = recipeType(recipe); closeTypeList(); recipeUrlInput.value = recipe.recipeUrl || "";
           sourceUrlInput.value = recipe.sourceUrl || ""; imageUrlInput.value = recipe.imageUrl || "";
           ingredientsEditorBody.replaceChildren();
@@ -905,7 +935,9 @@ def render_html(
           formTitle.textContent = recipe.id ? {t.js('edit_recipe')} : {t.js('add_recipe_title')}; deleteButton.hidden = !wasAddedManually;
           notRecipeButton.hidden = wasAddedManually || !recipe.sourceUrl || !hosted; saveStatus.textContent = "";
           reimportButton.hidden = !/instagram\\.com\\/(p|reels?)\\//.test(recipe.sourceUrl || "");
+          offerFullSearch(null); lookedUpUrl = "";
           deleteButton.disabled = false; notRecipeButton.disabled = false; reimportButton.disabled = false;
+          if (refreshing.has(recipeKey())) {{ lockEditor(); saveStatus.textContent = refreshText(refreshing.get(recipeKey())); }}
           if (!inline) {{ dialog.showModal(); titleInput.focus(); }}
         }};
         const noFilterResults = document.getElementById("no-filter-results");
@@ -986,7 +1018,6 @@ def render_html(
             .catch(() => {{}});
         }}
         // Recipes open in a popup over the home page; the grid card stays the source of truth.
-        let pushedRecipeUrl = false;
         const localToday = () => {{
           const d = new Date();
           return `${{d.getFullYear()}}-${{String(d.getMonth() + 1).padStart(2, "0")}}-${{String(d.getDate()).padStart(2, "0")}}`;
@@ -1067,6 +1098,10 @@ def render_html(
             status.textContent = {t.js('made_dates_load_failed')};
           }}
         }};
+        // Recipes open in a popup over the home page; the grid card stays the source of truth.
+        let pushedRecipeUrl = false;
+        let backPending = false; // a history.back() that closes a popup has not reached popstate yet
+        let openAfterBack = null; // a grid click on another popup, made while that back is pending
         const showRecipe = (id, updateUrl = true) => {{
           const selectedCard = gridCard(id); if (!selectedCard) return;
           const recipe = recipeFromCard(selectedCard);
@@ -1155,19 +1190,29 @@ def render_html(
         recipePage.addEventListener("close", () => {{
           dialog.append(form); recipePageCard.replaceChildren(); closeTypeList();
           if (!new URLSearchParams(window.location.search).has("recipe")) return;
-          if (pushedRecipeUrl) history.back(); else history.replaceState(null, "", "index.html");
+          if (pushedRecipeUrl) {{ backPending = true; history.back(); }} else history.replaceState(null, "", "index.html");
           pushedRecipeUrl = false;
         }});
         window.addEventListener("popstate", () => {{
+          backPending = false;
+          const next = openAfterBack; openAfterBack = null;
           const id = new URLSearchParams(window.location.search).get("recipe");
-          if (id) {{ showRecipe(id, false); return; }}
-          pushedRecipeUrl = false;
-          if (recipePage.open) recipePage.close();
+          if (id) showRecipe(id, false);
+          else {{
+            pushedRecipeUrl = false;
+            if (recipePage.open) recipePage.close();
+            if (next) showRecipe(next);
+          }}
+          // Another recipe on screen: the reload waits for it to close. The Refresh's own editor reloads at once.
+          if (reloadWanted && openDialog().open && recipeKey() !== reloadWanted) {{ reloadAfterEditor = reloadWanted; reloadWanted = false; }}
+          reloadWhenBackDone();
         }});
         document.addEventListener("click", (event) => {{
           const link = event.target.closest("a[data-open-recipe]");
           if (!link || !link.dataset.openRecipe || event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-          event.preventDefault(); showRecipe(link.dataset.openRecipe);
+          event.preventDefault();
+          // The popup that the Back is closing must finish closing first, so this one opens when that Back arrives.
+          if (backPending) openAfterBack = link.dataset.openRecipe; else showRecipe(link.dataset.openRecipe);
         }});
         document.getElementById("close-recipe-page").addEventListener("click", () => recipePage.close());
         let importedRecipeId = null;
@@ -1203,26 +1248,36 @@ def render_html(
         }};
         const importFailureText = async (resp) => {{
           const body = await resp.json().catch(() => ({{}}));
-          return resp.status === 503 && body.code === "rate_limited"
-            ? {t.js('reimport_source_rate_limited')}
+          const notFound = resp.status === 404;
+          const stoppedEarly = notFound && body.code === "search_stopped_early";
+          const text = stoppedEarly ? {t.js('reimport_source_not_recent')}
+            : resp.status === 503 && body.code === "rate_limited" ? {t.js('reimport_source_rate_limited')}
             : {t.js('reimport_source_failed')};
+          return {{ text, notFound, stoppedEarly }};
         }};
-        const resolveInstagramSource = async () => {{
+        const resolveInstagramSource = async (fullSearch = false) => {{
           const url = safeLink(sourceUrlInput.value.trim());
           if (!/instagram\\.com\\/(p|reels?)\\//.test(url)) {{ resolvedInstagram = null; return null; }}
           if (resolvedInstagram?.url === url) return resolvedInstagram.data;
           const requestedUrl = url;
-          let failure = {t.js('reimport_source_failed')};
-          saveStatus.textContent = {t.js('reimport_source_loading')};
+          const session = editorSession;
+          lookedUpUrl = url;
+          offerFullSearch(null);
+          let failure = {{ text: {t.js('reimport_source_failed')}, notFound: false, stoppedEarly: false }};
+          saveStatus.textContent = fullSearch ? {t.js('reimport_source_full_loading')} : {t.js('reimport_source_loading')};
           try {{
             const resp = await fetch("/api/import-instagram-url", {{
               method: "POST",
               headers: {{ "Content-Type": "application/json" }},
-              body: JSON.stringify({{ url }}),
+              body: JSON.stringify(fullSearch ? {{ url, fullSearch: true }} : {{ url }}),
             }});
             if (!resp.ok) {{ failure = await importFailureText(resp); throw new Error(); }}
             const data = await resp.json();
-            if (safeLink(sourceUrlInput.value.trim()) !== requestedUrl) return null;
+            if (session !== editorSession || editorLocked || safeLink(sourceUrlInput.value.trim()) !== requestedUrl) {{
+              // Another recipe or link is open now, or a Refresh locked this one: keep the server's import in step, leave the editor alone.
+              await adoptImportedFields(data);
+              return null;
+            }}
             const parsed = await adoptImportedFields(data);
             if (parsed.title && !titleInput.value.trim()) titleInput.value = parsed.title;
             if (parsed.ingredients?.length && !ingredientsEditorBody.rows?.length) {{
@@ -1237,26 +1292,42 @@ def render_html(
             saveStatus.textContent = "";
             return data;
           }} catch {{
-            if (safeLink(sourceUrlInput.value.trim()) === requestedUrl) {{
+            if (session === editorSession && !editorLocked && safeLink(sourceUrlInput.value.trim()) === requestedUrl) {{
               resolvedInstagram = null;
-              saveStatus.textContent = failure;
+              // A not-found link stays marked as looked up, so blur does not walk the profile again.
+              if (!failure.notFound) lookedUpUrl = "";
+              saveStatus.textContent = failure.text;
+              if (failure.stoppedEarly) offerFullSearch(() => {{ instagramResolution = resolveInstagramSource(true); }});
             }}
             return null;
           }}
         }};
         sourceUrlInput.addEventListener("input", () => {{
+          // A status about the previous link must not outlive this edit.
+          if (lookedUpUrl) saveStatus.textContent = "";
           resolvedInstagram = null;
+          lookedUpUrl = "";
+          offerFullSearch(null);
           clearTimeout(instagramResolutionTimer);
           if (!/instagram\\.com\\/(p|reels?)\\//.test(sourceUrlInput.value)) return;
           instagramResolutionTimer = setTimeout(() => {{ instagramResolution = resolveInstagramSource(); }}, 400);
         }});
         sourceUrlInput.addEventListener("change", () => {{
           clearTimeout(instagramResolutionTimer);
+          // Clicking the full-search button blurs this field first; the lookup must not restart and hide it.
+          const url = safeLink(sourceUrlInput.value.trim());
+          if (url && url === lookedUpUrl) return;
           instagramResolution = resolveInstagramSource();
+        }});
+        fullSearchButton.addEventListener("click", () => {{
+          const run = runFullSearch;
+          offerFullSearch(null);
+          if (run) run();
         }});
         recipePageCard.addEventListener("input", (event) => {{
           const notes = event.target.closest(".recipe-notes textarea"); if (!notes) return;
           const card = notes.closest("[data-recipe-id]");
+          if (replacedIds.has(card.dataset.recipeId)) return;
           const recipe = {{ ...recipeFromCard(gridCard(card.dataset.recipeId)), notes: notes.value }};
           card.dataset.recipe = gridCard(recipe.id).dataset.recipe = JSON.stringify(recipe);
           state.overrides[recipe.id] = recipe;
@@ -1265,6 +1336,7 @@ def render_html(
         recipePageCard.addEventListener("change", (event) => {{
           const select = event.target.closest(".recipe-prerequisite select"); if (!select) return;
           const card = select.closest("[data-recipe-id]");
+          if (replacedIds.has(card.dataset.recipeId)) return;
           const recipe = {{ ...recipeFromCard(gridCard(card.dataset.recipeId)), prerequisiteId: select.value }};
           state.overrides[recipe.id] = recipe;
           save(card.querySelector(".prerequisite-status")); updateCard(gridCard(recipe.id), recipe); updateCard(card, recipe);
@@ -1277,6 +1349,7 @@ def render_html(
         }});
         form.addEventListener("submit", async (event) => {{
           event.preventDefault();
+          if (editorLocked) return;
           const existingId = idInput.value;
           const existingCard = existingId ? grid.querySelector(`[data-recipe-id="${{CSS.escape(existingId)}}"]`) : null;
           const previous = existingCard ? recipeFromCard(existingCard) : {{}};
@@ -1353,13 +1426,11 @@ def render_html(
               recipe.id = importData.id;
               recipe.source = importData.source || recipe.source;
               recipe.sourceName = importData.sourceName || "";
-              if (parsed.ingredients?.length && !recipe.ingredients?.length) recipe.ingredients = parsed.ingredients;
-              if (parsed.instructions && !recipe.instructions) recipe.instructions = parsed.instructions;
-              if (parsed.title && !recipe.title) recipe.title = parsed.title;
+              if (parsed.ingredients?.length && isBlankField(recipe.ingredients)) recipe.ingredients = parsed.ingredients;
+              if (parsed.instructions && isBlankField(recipe.instructions)) recipe.instructions = parsed.instructions;
+              if (parsed.title && isBlankField(recipe.title)) recipe.title = parsed.title;
               state.overrides[recipe.id] = recipe;
-              const oldIdx = state.order.indexOf(existingId);
-              if (oldIdx !== -1) state.order.splice(oldIdx, 1, recipe.id);
-              else if (!state.order.includes(recipe.id)) state.order.push(recipe.id);
+              moveRecipe(existingId, recipe.id);
               save(saveStatus);
               location.reload();
               return;
@@ -1415,19 +1486,60 @@ def render_html(
           applySourceFilter();
           openDialog().close();
         }});
-        reimportButton.addEventListener("click", async () => {{
+        // A reload that overtakes a popup back would reopen the popup that back closes, so it waits for the back.
+        // Both hold the key of the Refresh that asks for the reload.
+        let reloadWanted = false;
+        const reloadWhenBackDone = () => {{
+          if (!reloadWanted || backPending) return;
+          reloadWanted = false;
+          pendingSave.then(() => location.reload());
+        }};
+        const reloadWhenEditorCloses = () => {{
+          if (!reloadAfterEditor || openDialog().open) return;
+          reloadWanted = reloadAfterEditor;
+          reloadAfterEditor = false;
+          reloadWhenBackDone();
+        }};
+        dialog.addEventListener("close", reloadWhenEditorCloses);
+        recipePage.addEventListener("close", reloadWhenEditorCloses);
+        // The blank rule of fill_recipe_override: missing, whitespace-only, an empty list, or an "N likes" title.
+        const staleTitle = /[\\d.,]+[KkMm]?\\s*likes?/;
+        const isBlankField = (value) => Array.isArray(value) ? value.length === 0 : !String(value ?? "").trim() || staleTitle.test(String(value));
+        // A replacing import takes the old recipe's place, and any prerequisite that named the old id. No recipe can name itself as its prerequisite.
+        const moveRecipe = (oldId, newId) => {{
+          if (oldId === newId) return;
+          delete state.overrides[oldId];
+          state.order = state.order.filter((recipeId) => recipeId !== newId);
+          const at = state.order.indexOf(oldId);
+          if (at !== -1) state.order[at] = newId;
+          for (const recipe of Object.values(state.overrides)) {{
+            if (recipe.prerequisiteId === oldId) recipe.prerequisiteId = newId;
+          }}
+          if (state.overrides[newId]?.prerequisiteId === newId) state.overrides[newId].prerequisiteId = "";
+          grid.querySelectorAll("[data-recipe-id]").forEach((card) => {{
+            const recipe = recipeFromCard(card);
+            if (recipe.prerequisiteId === oldId) card.dataset.recipe = JSON.stringify({{ ...recipe, prerequisiteId: newId }});
+          }});
+          if (!state.order.includes(newId)) state.order.push(newId);
+        }};
+        const reimportSource = async (fullSearch = false) => {{
           const url = sourceUrlInput.value.trim();
           if (!url) return;
-          reimportButton.disabled = true;
-          let failure = {t.js('reimport_source_failed')};
-          saveStatus.textContent = {t.js('reimport_source_loading')};
+          const id = idInput.value;
+          const key = recipeKey();
+          if (refreshing.has(key)) return;
+          const body = {{ url }};
+          const card = id ? grid.querySelector(`[data-recipe-id="${{CSS.escape(id)}}"]`) : null;
+          if (card && recipeFromCard(card).added_via === "manual") {{
+            body.replaces = id;
+          }}
+          if (fullSearch) body.fullSearch = true;
+          refreshing.set(key, fullSearch);
+          lockEditor();
+          offerFullSearch(null);
+          let failure = {{ text: {t.js('reimport_source_failed')}, notFound: false, stoppedEarly: false }};
+          saveStatus.textContent = refreshText(fullSearch);
           try {{
-            const id = idInput.value;
-            const body = {{ url }};
-            const card = id ? grid.querySelector(`[data-recipe-id="${{CSS.escape(id)}}"]`) : null;
-            if (card && recipeFromCard(card).added_via === "manual") {{
-              body.replaces = id;
-            }}
             const resp = await fetch("/api/import-instagram-url", {{
               method: "POST",
               headers: {{ "Content-Type": "application/json" }},
@@ -1436,17 +1548,42 @@ def render_html(
             if (!resp.ok) {{ failure = await importFailureText(resp); throw new Error(); }}
             const data = await resp.json();
             const parsed = await adoptImportedFields(data);
-            const existingRecipe = id ? recipeFromCard(grid.querySelector(`[data-recipe-id="${{CSS.escape(id)}}"]`)) : {{}};
-            const updated = {{ ...existingRecipe, ...parsed, id: data.id, source: data.source || "unknown", sourceName: data.sourceName || "" }};
+            // Merge into the recipe as it is saved now, so notes or a prerequisite changed meanwhile are kept.
+            const existingRecipe = id ? recipeFromCard(gridCard(id)) : {{}};
+            const replaced = body.replaces && body.replaces !== data.id;
+            // A replacing import keeps the user's own fields; the caption only fills the blank ones.
+            const fields = replaced ? Object.fromEntries(Object.entries(parsed).filter(([key]) => isBlankField(existingRecipe[key]))) : parsed;
+            const updated = {{ ...existingRecipe, ...fields, id: data.id, source: data.source || "unknown", sourceName: data.sourceName || "" }};
             state.overrides[data.id] = updated;
+            if (replaced) {{
+              // The old id is gone: no page control may write it again before the reload.
+              replacedIds.add(id);
+              gridCard(id)?.remove();
+              moveRecipe(id, data.id);
+              if (new URLSearchParams(location.search).get("recipe") === id) {{ history.replaceState(null, "", "index.html"); pushedRecipeUrl = false; }}
+            }}
             if (!state.order.includes(data.id)) state.order.push(data.id);
-            save(saveStatus);
-            location.reload();
+            // The recipe's own editor or popup is on screen: reload once saved. Another recipe is open: wait until it closes.
+            if (openDialog().open && recipeKey() === key) {{
+              if (await save(saveStatus)) {{ reloadWanted = key; reloadWhenBackDone(); }} else unlockEditor();
+            }} else {{
+              persistenceStatus.hidden = false;
+              if (await save(persistenceStatus)) {{
+                persistenceStatus.hidden = true;
+                if (openDialog().open) {{ reloadAfterEditor = key; reloadWhenEditorCloses(); }} else {{ reloadWanted = key; reloadWhenBackDone(); }}
+              }}
+            }}
+            refreshing.delete(key);
           }} catch {{
-            saveStatus.textContent = failure;
-            reimportButton.disabled = false;
+            refreshing.delete(key);
+            if (recipeKey() === key) {{
+              unlockEditor();
+              saveStatus.textContent = failure.text;
+              if (failure.stoppedEarly) offerFullSearch(() => reimportSource(true));
+            }}
           }}
-        }});
+        }};
+        reimportButton.addEventListener("click", () => reimportSource());
       }})();
     </script>
     <script>{t.fill(_IMPORT_POST_SCRIPT.replace('@@import_reasons@@', _import_reasons_js(t)))}</script>
