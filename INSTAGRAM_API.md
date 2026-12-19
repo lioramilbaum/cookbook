@@ -97,10 +97,12 @@ Posts stored during the run do not count, so a run never stops because of its ow
   can then still count as complete, because the check compares only counts.
 - Limitation: posts imported by URL count as already stored. If a whole page (50 posts) of
   the newest posts was imported by URL, the next run can stop at that page and miss other
-  new posts further down the profile. Import by URL can still fetch those.
+  new posts further down the profile. Import by URL can still fetch those, with a full
+  search (`fullSearch`, see [URL import](#url-import)), not with the quick search.
 
 Import by URL saves only that one post. It still searches the profile page by page, and
-it does not change the flag.
+it does not change the flag. Its quick search stops at the first page of stored posts
+(see [URL import](#url-import)).
 
 Instagram can ask the client to slow down. The run then waits (at most 60 minutes per
 request, up to three times) and the page counts down the wait. The whole job stops after
@@ -134,7 +136,7 @@ These are measurements from one live run. They are not Meta's documented limits.
   saved a new post; see [Early stop](#early-stop)) makes about 36 requests; on one profile
   of 1,735 posts with nothing new, it took about 2 minutes.
 - A post that reappears deep in the profile is not found by later runs (see
-  [Early stop](#early-stop)).
+  [Early stop](#early-stop)). Import by URL finds it only with a full search.
 - Meta does not document the allowance per endpoint. It was only observed.
 
 ## Troubleshooting
@@ -161,7 +163,8 @@ printed when they happen. The usage line is printed at the end of every run.
 - `Instagram API waiting: http=<n> code=<n> subcode=<n> wait=<s> requests=<n> app_usage=<a>/<b>/<c> buc_usage=<a>/<b>/<c>`
   when a rate-limit wait starts.
 - `Instagram API usage: requests=<n> app_usage=<a>/<b>/<c> buc_usage=<a>/<b>/<c>` at the
-  end of every run, whatever the outcome.
+  end of every run, whatever the outcome, and after every import by URL (quick or full
+  search). It does not say which kind of import it came from.
 - `Instagram API stopped: reason=<code> http=<n> code=<n> subcode=<n>` when a run stops.
 - `Instagram URL import stopped: reason=<code> http=<n> code=<n> subcode=<n>` when a URL
   import fails.
@@ -180,6 +183,18 @@ recent response that carried the header.
 In the recipe editor, pasting an Instagram post link fills in that post. Only posts from
 the configured profile can be imported this way. Any other link returns "not found" and
 the recipe is saved as a manual recipe with its link.
+
+The quick search stops early when the flag is on, the link is not stored, and a page of
+the newest posts holds only stored posts (the same rule as [Early stop](#early-stop)). The
+reply is then 404 with `"code": "search_stopped_early"`, and the editor offers "Search the
+whole profile". A search that walks to the end, or a link that is not an Instagram post,
+gets the same 404 without a code. A link that is already stored, or hidden, never stops
+the search early.
+
+The full search is the same request with `"fullSearch": true` in the JSON body. It walks
+the whole profile, which can take a few minutes and use up the hourly allowance, so the
+editor starts it only when you click the button. A `fullSearch` value that is not a
+boolean returns 400.
 
 A URL import never waits. A network error, a rate limit or an unexpected response fails
 at once, and the recipe is saved as a manual recipe with its link. The client never

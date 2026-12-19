@@ -37,7 +37,11 @@ from .made_date_repository import (
     remove_made_date,
 )
 from .models import Recipe, RecipeState
-from .post_import_job import import_post_by_url, populate_recipe_from_caption
+from .post_import_job import (
+    SearchStoppedEarly,
+    import_post_by_url,
+    populate_recipe_from_caption,
+)
 from .post_repository import (
     create_manual_recipe,
     delete_manual_recipe,
@@ -746,11 +750,21 @@ def make_handler(
                         raise ValueError
                     url = body["url"].strip()
                     replaces = body.get("replaces", "").strip() if isinstance(body.get("replaces"), str) else None
+                    full_search = body.get("fullSearch", False)
+                    if type(full_search) is not bool:
+                        raise ValueError
                 except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
                     self._json_response(400, {"error": "Expected a JSON object with a url"})
                     return
                 try:
-                    result = import_post_by_url(root, factory, url)
+                    result = import_post_by_url(root, factory, url, full_search=full_search)
+                except SearchStoppedEarly:
+                    # Only the code tells this 404 apart from a plain miss; the URL stays out of the reply.
+                    self._json_response(404, {
+                        "error": "Post not found among the newest posts of the configured Instagram profile",
+                        "code": "search_stopped_early",
+                    })
+                    return
                 except InstagramApiError as error:
                     # Numbers and the reason code only; the URL, shortcode and Meta's message stay out.
                     print(f"Instagram URL import stopped: {error.diagnostic()}", file=sys.stderr, flush=True)

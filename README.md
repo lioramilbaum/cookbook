@@ -19,7 +19,7 @@ header. The importer reads your profile through Meta's official Instagram Graph 
   reviewed is lower than the total; that is normal. When Instagram asks
   the importer to slow down, the page counts down the wait.
 - The server log gets numbers-only lines: `Instagram API waiting: ...` when a wait starts,
-  and `Instagram API usage: ...` at the end of every run. See
+  and `Instagram API usage: ...` at the end of every run and after every import by URL. See
   [INSTAGRAM_API.md](INSTAGRAM_API.md#log-lines).
 - A run stops after 6 hours at most. The next click imports whatever is still missing;
   after a stop that saved a new post, it walks the whole profile once more.
@@ -27,6 +27,10 @@ header. The importer reads your profile through Meta's official Instagram Graph 
   that recipe once, after the refresh. Otherwise the cookbook simply refreshes.
 - Pasting an Instagram link into a recipe fills it in only when the post belongs to the
   configured profile. Other links are saved as manual recipes with their link.
+- That search stops early at a page of already-stored posts, so a link to a post that is not
+  among the newest posts can be reported as not found. The editor then offers "Search the
+  whole profile". That full search can take a few minutes and use up Instagram's hourly
+  request limit, so it runs only when you click the button.
 
 The button is available only on the hosted cookbook. Opening a page never starts an import.
 
@@ -54,7 +58,8 @@ Measurements from one live run. They are not Meta's documented limits.
   saved a new post) makes about 36 requests; on one profile of 1,735 posts with nothing
   new, it took about 2 minutes.
 - A post that reappears deep in the profile, for example one that was unarchived, is not
-  found by later runs. Import by URL still finds it.
+  found by later runs. Import by URL finds it only through the whole-profile search; the
+  normal URL search stops early.
 - Import by URL saves only that one post. It still searches the profile page by page.
 - Meta does not document the allowance per endpoint. It was only observed.
 
