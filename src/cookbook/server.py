@@ -40,14 +40,12 @@ from .models import Recipe, RecipeState
 from .post_import_job import (
     SearchStoppedEarly,
     import_post_by_url,
-    populate_recipe_from_caption,
 )
 from .post_repository import (
     create_manual_recipe,
     delete_manual_recipe,
     load_recipes,
     mark_not_recipe,
-    replace_manual_with_import,
 )
 from .rating_repository import all_ratings, parse_rating, set_rating
 from .recipe_image_repository import load_recipe_image
@@ -150,6 +148,15 @@ def _valid_items(value: Any) -> bool:
     """Return whether value is a safe shopping-list payload."""
 
     return valid_items(value)
+
+
+def _parse_replaces(value: Any) -> tuple[str, str]:
+    """Read ``{"id": manual recipe id, "by": imported recipe id}``; raise ValueError otherwise."""
+
+    if (not isinstance(value, dict) or set(value) != {"id", "by"}
+            or not all(isinstance(part, str) and part for part in value.values())):
+        raise ValueError("Invalid replacement")
+    return value["id"], value["by"]
 
 
 def _trello_request(
@@ -582,10 +589,11 @@ def make_handler(
                     if not 0 < length <= 1_000_000:
                         raise ValueError
                     payload = json.loads(self.rfile.read(length))
-                    if not isinstance(payload, dict) or set(payload) != {"state", "revision"}:
+                    if not isinstance(payload, dict) or set(payload) - {"replaces"} != {"state", "revision"}:
                         raise ValueError
+                    replaces = _parse_replaces(payload["replaces"]) if "replaces" in payload else None
                     previous_overrides = override_image_urls(factory)
-                    revision = save_recipe_state(factory, payload["state"], payload["revision"])
+                    revision = save_recipe_state(factory, payload["state"], payload["revision"], replaces)
                 except RecipeStateConflict:
                     self._json_response(409, {"error": "Recipe state changed; reload before saving"})
                     return
@@ -601,6 +609,12 @@ def make_handler(
                 }
                 if photo_backfill is not None and changed:
                     photo_backfill.request_replacements(changed)
+                if replaces is not None:
+                    # Before the reply: the page reloads as soon as it arrives.
+                    try:
+                        imports.refresh()
+                    except (SQLAlchemyError, OSError, TypeError, ValueError):
+                        pass  # The change is persisted; the report will pick it up on the next render.
                 self._json_response(200, {"revision": revision})
                 return
             if urlsplit(self.path).path != "/api/shopping-list":
@@ -748,8 +762,10 @@ def make_handler(
                     body = json.loads(self.rfile.read(length))
                     if not isinstance(body, dict) or "url" not in body or not isinstance(body["url"], str):
                         raise ValueError
+                    if "replaces" in body:
+                        # Sent by pages from before replacements moved to the state save; refuse, so nothing is half done.
+                        raise ValueError
                     url = body["url"].strip()
-                    replaces = body.get("replaces", "").strip() if isinstance(body.get("replaces"), str) else None
                     full_search = body.get("fullSearch", False)
                     if type(full_search) is not bool:
                         raise ValueError
@@ -779,17 +795,19 @@ def make_handler(
                     return
                 shortcode, source, source_name, image_url = result
 
-                # If replacing a custom recipe, move its made-dates and delete it
-                if replaces and replaces != shortcode:
-                    try:
-                        replace_manual_with_import(factory, replaces, shortcode)
-                    except SQLAlchemyError:
-                        pass  # Non-fatal; the new recipe is still imported
-
+                caption_fields = {}
                 try:
-                    filled = populate_recipe_from_caption(factory, shortcode)
+                    with factory() as session:
+                        stored = session.get(Recipe, shortcode)
+                        if stored is not None:
+                            from .site_pages import title_from_caption
+
+                            caption_fields = {
+                                "caption": stored.caption,
+                                "title": title_from_caption(stored.caption),
+                            }
                 except SQLAlchemyError:
-                    filled = None
+                    pass
 
                 try:
                     imports.refresh()
@@ -801,9 +819,7 @@ def make_handler(
                     "sourceName": source_name,
                     "imageUrl": image_url,
                 }
-                if filled is not None:
-                    response["stateRevision"] = filled[0]
-                    response["parsed"] = filled[1]
+                response.update(caption_fields)
                 self._json_response(200, response)
                 return
             if urlsplit(self.path).path != "/api/trello/cards":

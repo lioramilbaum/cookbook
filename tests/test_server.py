@@ -708,8 +708,8 @@ def test_recipe_photo_served_from_database_including_legacy_saved_urls(tmp_path)
 
 
 
-def test_import_by_url_returns_parsed_fields(tmp_path, monkeypatch):
-    """POST /api/import-instagram-url should return parsed caption fields if available."""
+def test_import_by_url_returns_the_stored_caption_and_a_title_and_leaves_the_state_alone(tmp_path, monkeypatch):
+    """POST /api/import-instagram-url returns the stored caption and a title from its first line only."""
     import io
     import json
 
@@ -719,6 +719,7 @@ def test_import_by_url_returns_parsed_fields(tmp_path, monkeypatch):
     from cookbook import post_import_job
     from cookbook.database import Base, session_scope
     from cookbook.models import Recipe, RecipeState
+    from cookbook.recipe_state_repository import load_recipe_state
 
     # Create config file
     (tmp_path / "cookbook.toml").write_text('username = "example"\nlimit = 1\n')
@@ -733,13 +734,15 @@ def test_import_by_url_returns_parsed_fields(tmp_path, monkeypatch):
             RecipeState(id=1, revision=1, payload={"overrides": {}, "custom": []})
         )
 
+    caption = "עוגת שוקולד\n\nמצרכים:\n2 כוסות קמח\n1 כוס סוכר\n\nאופן ההכנה:\nערבבו הכל"
+
     # Mock import_post_by_url to insert a real recipe with a caption
     def mock_import_by_url(root, factory, url, full_search=False):
         with session_scope(factory) as session:
             recipe = Recipe(
                 id="test_shortcode",
                 image_url="https://example.com/photo.jpg",
-                caption="עוגת שוקולד\n\nמצרכים:\n2 כוסות קמח\n1 כוס סוכר\n\nאופן ההכנה:\nערבבו הכל",
+                caption=caption,
                 timestamp_utc="2026-01-01T00:00:00Z",
                 source="test_user",
                 source_name="Test User",
@@ -763,20 +766,16 @@ def test_import_by_url_returns_parsed_fields(tmp_path, monkeypatch):
 
     status, payload = responses.pop()
     assert status == 200, f"Got {status} with payload: {payload}"
-    assert payload["id"] == "test_shortcode"
-    assert "stateRevision" in payload
-    assert "parsed" in payload
-    assert payload["parsed"].get("ingredients")  # Should have parsed ingredients
-    assert payload["stateRevision"] == 2  # Revision should be 2 (was 1, now 2)
-
-    # Verify that the page's follow-up save works
-    from cookbook.recipe_state_repository import load_recipe_state, save_recipe_state
-
-    state = load_recipe_state(factory)
-    assert state["revision"] == 2
-    # Save with revision 2 should work (no conflict)
-    new_rev = save_recipe_state(factory, state["state"], 2)
-    assert new_rev == 3
+    assert "parsed" not in payload and "stateRevision" not in payload  # The page no longer receives parsed fields.
+    assert payload == {
+        "id": "test_shortcode",
+        "source": "test_user",
+        "sourceName": "Test User",
+        "imageUrl": "https://example.com/photo.jpg",
+        "caption": caption,
+        "title": "עוגת שוקולד",
+    }
+    assert load_recipe_state(factory)["revision"] == 1
 
 
 def test_trello_card_request_does_not_overwrite_database_url(tmp_path, monkeypatch) -> None:

@@ -58,25 +58,6 @@ def _report_line(line: str) -> None:
     print(line, file=sys.stderr, flush=True)
 
 
-def populate_recipe_from_caption(
-    factory: sessionmaker[Session], recipe_id: str
-) -> tuple[int, dict] | None:
-    """Extract metadata from a recipe's caption and populate the override."""
-    from .caption_parser import parse_caption
-    from .recipe_state_repository import fill_recipe_override
-
-    with factory() as session:
-        recipe = session.get(Recipe, recipe_id)
-        if recipe is None:
-            return None
-        caption = recipe.caption
-
-    fields = parse_caption(caption).as_override()
-    if not fields:
-        return None
-    return fill_recipe_override(factory, recipe_id, fields)
-
-
 def _recipe_from_media(item: MediaItem, page: ProfilePage) -> Recipe:
     """Map one API post onto a recipe and its post row (nothing is written here)."""
 
@@ -243,11 +224,6 @@ def import_new_posts(
                     stored = 0
                 if not stored:
                     photos_missing += 1
-
-                try:
-                    populate_recipe_from_caption(factory, item.shortcode)
-                except Exception as error:  # noqa: BLE001 - a caption never fails the import.
-                    report(f"Caption parsing skipped: {type(error).__name__}")
             reviewed += page.skipped
             skipped += page.skipped
             # A page with only unusable posts never stops the run.

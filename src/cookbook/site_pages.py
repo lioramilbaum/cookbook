@@ -10,6 +10,7 @@ from urllib.parse import unquote, urlsplit
 from .i18n import DEFAULT_LOCALE, Translator
 from .import_reasons import REASONS
 from .models import Recipe
+from .recipe_state_repository import MAX_CAPTION_LENGTH
 
 # Stored as a recipe's type when none is chosen. It is data, not a UI string, so it
 # stays the same in every locale.
@@ -34,6 +35,13 @@ def _recipe_name_from_url(recipe_url: str) -> str:
     return " ".join(name.split()) or "Recipe"
 
 
+def title_from_caption(caption: str) -> str:
+    """The first non-blank caption line, cut to the title field's length."""
+
+    caption_lines = [line.strip() for line in caption.splitlines() if line.strip()]
+    return caption_lines[0][:160] if caption_lines else ""
+
+
 def _title_for_recipe(recipe: Recipe, titles: dict[str, str]) -> str:
     """Prefer a user-provided title, then use the first caption line."""
 
@@ -44,8 +52,7 @@ def _title_for_recipe(recipe: Recipe, titles: dict[str, str]) -> str:
     if sidecar_title:
         return sidecar_title
 
-    caption_lines = [line.strip() for line in recipe.caption.splitlines() if line.strip()]
-    return caption_lines[0] if caption_lines else ""
+    return title_from_caption(recipe.caption)
 
 
 _RECIPE_STATE_SCRIPT = r"""
@@ -58,7 +65,7 @@ _RECIPE_STATE_SCRIPT = r"""
         let blocked = false;
         let pendingSave = Promise.resolve();
         const backupKey = `${storageKey}-backup-${Date.now()}`;
-        const persistSnapshot = async (snapshot) => {
+        const persistSnapshot = async (snapshot, replaces) => {
           if (blocked) throw new Error(@@recipes_reload_blocked@@);
           // Filter out added_via from all recipes in overrides before sending
           const cleanSnapshot = { ...snapshot, overrides: {} };
@@ -68,8 +75,8 @@ _RECIPE_STATE_SCRIPT = r"""
           }
           const response = await fetch("/api/recipe-state", {
             method: "PUT", headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ state: cleanSnapshot, revision }),
-          });
+            body: JSON.stringify({ state: cleanSnapshot, revision, replaces }),
+          }).catch(() => { throw new Error(@@recipes_save_failed@@); });
           if (!response.ok) {
             blocked = true;
             throw new Error(response.status === 409
@@ -102,7 +109,8 @@ _RECIPE_STATE_SCRIPT = r"""
           target.textContent = message;
           if (temporary) target.saveTimer = setTimeout(() => { target.textContent = ""; }, 2000);
         };
-        const save = (target) => {
+        // ``replaces`` ({id, by}) asks the server to replace a manual recipe in the same transaction.
+        const save = (target, replaces) => {
           const version = (statusVersions.get(target) || 0) + 1;
           statusVersions.set(target, version);
           const report = (message, temporary = false) => {
@@ -122,7 +130,7 @@ _RECIPE_STATE_SCRIPT = r"""
           report(@@saving@@);
           pendingSave = pendingSave.then(async () => {
             try {
-              await persistSnapshot(snapshot);
+              await persistSnapshot(snapshot, replaces);
               report(@@saved@@, true);
               return true;
             } catch (error) {
@@ -294,6 +302,9 @@ def render_html(
         )
 
     base_recipes_json = json.dumps(base_recipes, ensure_ascii=False).replace("<", "\\u003c")
+    captions_json = json.dumps(
+        {recipe.id: recipe.caption for recipe in recipes if recipe.caption.strip()}, ensure_ascii=False
+    ).replace("<", "\\u003c")
     safe_favicon_href = html.escape(favicon_href, quote=True)
     card_template = (
         '<header class="card-header"><h2 class="card-title" dir="auto"><a class="recipe-detail-link"></a></h2>'
@@ -509,6 +520,7 @@ def render_html(
       .type-combobox li.new {{ color: #8db7ff; }}
       .recipe-form select {{ box-sizing: border-box; width: 100%; border: 1px solid #3a414f; border-radius: 7px; padding: 10px 12px; background: #101218; color: #eceef3; font: inherit; }}
       .recipe-form textarea {{ box-sizing: border-box; width: 100%; min-height: 110px; resize: vertical; border: 1px solid #3a414f; border-radius: 7px; padding: 10px 12px; background: #101218; color: #eceef3; font: inherit; }}
+      #recipe-caption {{ field-sizing: content; }}
       .ingredients-editor {{ display: grid; gap: 8px; }}
       .ingredients-editor > span {{ color: #cbd1dc; }}
       .ingredients-editor-table {{ width: 100%; border-collapse: collapse; table-layout: fixed; }}
@@ -609,6 +621,7 @@ def render_html(
           <button class="add-ingredient" id="add-ingredient" type="button">{t.html('add_ingredient')}</button>
         </div>
         <label>{t.html('instructions')} <textarea id="recipe-instructions" maxlength="10000" dir="auto" placeholder="{t.html('instructions_placeholder')}"></textarea></label>
+        <label>{t.html('caption')} <textarea id="recipe-caption" dir="auto"></textarea></label>
         <p class="save-status" id="save-status" aria-live="polite"></p>
         <button type="button" id="full-search" class="secondary-button" hidden>{t.html('reimport_source_full_search')}</button>
         <div class="form-actions">
@@ -627,6 +640,8 @@ def render_html(
         {_FORMAT_SCRIPT}
         const scrollStorageKey = "cookbook-main-scroll-position";
         const baseRecipes = {base_recipes_json};
+        const captions = Object.assign(Object.create(null), {captions_json});
+        const captionLimit = {MAX_CAPTION_LENGTH};
         const grid = document.getElementById("recipe-grid");
         const dialog = document.getElementById("recipe-dialog");
         const recipePage = document.getElementById("recipe-page");
@@ -648,6 +663,20 @@ def render_html(
         let reloadAfterEditor = false;
         const ingredientsEditorBody = document.getElementById("ingredients-editor-body");
         const instructionsInput = document.getElementById("recipe-instructions");
+        const captionInput = document.getElementById("recipe-caption");
+        let loadedCaption = "";
+        const adoptCaption = (data) => {{ if (typeof data.caption === "string") captions[data.id] = data.caption; }};
+        // An edit is stored only when it differs from the post's own caption. Several texts are all kept.
+        const unixLines = (text) => text.replace(/\\r\\n?/g, "\\n");
+        const setCaption = (recipe, ...texts) => {{
+          const seen = new Set([unixLines(captions[recipe.id] || "")]);
+          const own = texts.filter((text) => {{
+            if (!(text || "").trim() || seen.has(unixLines(text))) return false;
+            seen.add(unixLines(text));
+            return true;
+          }});
+          if (own.length) recipe.caption = own.join("\\n\\n"); else delete recipe.caption;
+        }};
         const typeInput = document.getElementById("recipe-type");
         const typeList = document.getElementById("recipe-type-list");
         const unknownType = {json.dumps(_UNKNOWN_TYPE, ensure_ascii=False)};
@@ -932,6 +961,8 @@ def render_html(
           const ingredients = normalizeIngredients(recipe.ingredients);
           (ingredients.length ? ingredients : [{{}}]).forEach(addIngredientRow);
           instructionsInput.value = recipe.instructions || "";
+          captionInput.value = recipe.caption || captions[recipe.id] || ""; loadedCaption = captionInput.value;
+          captionInput.placeholder = captions[recipe.id] ? {t.js('caption_placeholder')} : "";
           formTitle.textContent = recipe.id ? {t.js('edit_recipe')} : {t.js('add_recipe_title')}; deleteButton.hidden = !wasAddedManually;
           notRecipeButton.hidden = wasAddedManually || !recipe.sourceUrl || !hosted; saveStatus.textContent = "";
           reimportButton.hidden = !/instagram\\.com\\/(p|reels?)\\//.test(recipe.sourceUrl || "");
@@ -1238,14 +1269,6 @@ def render_html(
         }});
         document.getElementById("add-ingredient").addEventListener("click", () => addIngredientRow());
         document.getElementById("cancel-recipe").addEventListener("click", () => openDialog().close());
-        const adoptImportedFields = async (data) => {{
-          if (!data?.stateRevision) return {{}};
-          await pendingSave;
-          if (data?.stateRevision !== revision + 1) return {{}};
-          state.overrides[data.id] = {{...state.overrides[data.id], ...data.parsed}};
-          revision = data.stateRevision;
-          return data.parsed || {{}};
-        }};
         const importFailureText = async (resp) => {{
           const body = await resp.json().catch(() => ({{}}));
           const notFound = resp.status === 404;
@@ -1273,20 +1296,14 @@ def render_html(
             }});
             if (!resp.ok) {{ failure = await importFailureText(resp); throw new Error(); }}
             const data = await resp.json();
+            adoptCaption(data);
             if (session !== editorSession || editorLocked || safeLink(sourceUrlInput.value.trim()) !== requestedUrl) {{
               // Another recipe or link is open now, or a Refresh locked this one: keep the server's import in step, leave the editor alone.
-              await adoptImportedFields(data);
               return null;
             }}
-            const parsed = await adoptImportedFields(data);
-            if (parsed.title && !titleInput.value.trim()) titleInput.value = parsed.title;
-            if (parsed.ingredients?.length && !ingredientsEditorBody.rows?.length) {{
-              for (const ingredient of parsed.ingredients) {{
-                const row = ingredientsEditorBody.insertRow();
-                row.innerHTML = `<td><input data-field="name" type="text" value="${{html(ingredient.name)}}"></td><td><input data-field="amount" type="text" value="${{html(ingredient.amount)}}"></td><td><input data-field="varieties" type="text" value="${{html(ingredient.varieties)}}"></td><td><button type="button" class="remove-ingredient-row" aria-label="{t.js('remove_ingredient')}">✕</button></td>`;
-              }}
-            }}
-            if (parsed.instructions && !instructionsInput.value.trim()) instructionsInput.value = parsed.instructions;
+            if (data.title && !titleInput.value.trim() && !gridCard(data.id)) titleInput.value = data.title;
+            // The caption is not copied into the field: an empty field already means "use the original".
+            if (!idInput.value && data.caption) captionInput.placeholder = {t.js('caption_placeholder')};
             resolvedInstagram = {{ url: requestedUrl, data }};
             if (data.imageUrl) imageUrlInput.value = data.imageUrl;
             saveStatus.textContent = "";
@@ -1353,6 +1370,13 @@ def render_html(
           const existingId = idInput.value;
           const existingCard = existingId ? grid.querySelector(`[data-recipe-id="${{CSS.escape(existingId)}}"]`) : null;
           const previous = existingCard ? recipeFromCard(existingCard) : {{}};
+          const typedCaption = captionInput.value;
+          const captionChanged = typedCaption !== loadedCaption;
+          if (captionChanged && typedCaption.length > captionLimit) {{
+            showSaveStatus(saveStatus, {t.js('caption_too_long')}.replace("{{limit}}", captionLimit));
+            captionInput.focus();
+            return;
+          }}
           const title = titleInput.value.trim();
           const recipeUrl = safeLink(recipeUrlInput.value.trim());
           const extraRecipeLinks = (previous.recipeUrls || [])
@@ -1409,32 +1433,39 @@ def render_html(
             notes: previous.notes || "",
             source: resolvedData?.source || previous.source || "unknown",
             sourceName: resolvedData?.sourceName || previous.sourceName || "",
-            added_via: resolvedData ? "instagram" : previous.added_via || "manual",
+            added_via: !existingId && resolvedData ? "instagram" : previous.added_via || "manual",
           }};
+          setCaption(recipe, existingId ? "" : state.overrides[recipe.id]?.caption, captionChanged ? typedCaption : previous.caption);
+          if (!existingId && (recipe.caption || "").length > captionLimit) {{
+            showSaveStatus(saveStatus, joinedCaptionText);
+            return;
+          }}
           if (!recipe.title) return;
           await addTypeName(recipe.type);
           const isInstagramImportable = isEditingManual && /instagram\\.com\\/(p|reels?)\\//.test(recipe.sourceUrl || "");
           if (isInstagramImportable) {{
-            const importResp = await fetch("/api/import-instagram-url", {{
-              method: "POST",
-              headers: {{ "Content-Type": "application/json" }},
-              body: JSON.stringify({{ url: recipe.sourceUrl, replaces: existingId }}),
-            }});
-            if (importResp.ok) {{
-              const importData = await importResp.json();
-              const parsed = await adoptImportedFields(importData);
-              recipe.id = importData.id;
-              recipe.source = importData.source || recipe.source;
-              recipe.sourceName = importData.sourceName || "";
-              if (parsed.ingredients?.length && isBlankField(recipe.ingredients)) recipe.ingredients = parsed.ingredients;
-              if (parsed.instructions && isBlankField(recipe.instructions)) recipe.instructions = parsed.instructions;
-              if (parsed.title && isBlankField(recipe.title)) recipe.title = parsed.title;
-              state.overrides[recipe.id] = recipe;
-              moveRecipe(existingId, recipe.id);
-              save(saveStatus);
-              location.reload();
+            if (joinedCaptionTooLong(recipe, postShortcode(recipe.sourceUrl), existingId)) {{
+              showSaveStatus(saveStatus, joinedCaptionText);
               return;
             }}
+            const key = recipeKey();
+            if (refreshing.has(key)) return;
+            refreshing.set(key, false);
+            lockEditor();
+            saveStatus.textContent = refreshText(false);
+            const importData = await fetch("/api/import-instagram-url", {{
+              method: "POST",
+              headers: {{ "Content-Type": "application/json" }},
+              body: JSON.stringify({{ url: recipe.sourceUrl }}),
+            }}).then((resp) => resp.ok ? resp.json() : null).catch(() => null);
+            if (importData) {{
+              // Notes and the prerequisite are saved outside this form, also while the import runs.
+              const {{ notes = "", prerequisiteId = "" }} = recipeFromCard(gridCard(existingId));
+              await storeImported(key, existingId, importData, {{ ...recipe, notes, prerequisiteId }});
+            }}
+            refreshing.delete(key);
+            if (importData) return;
+            if (recipeKey() === key) unlockEditor();
           }}
           state.overrides[recipe.id] = recipe;
           if (!state.order.includes(recipe.id)) state.order.push(recipe.id);
@@ -1502,9 +1533,6 @@ def render_html(
         }};
         dialog.addEventListener("close", reloadWhenEditorCloses);
         recipePage.addEventListener("close", reloadWhenEditorCloses);
-        // The blank rule of fill_recipe_override: missing, whitespace-only, an empty list, or an "N likes" title.
-        const staleTitle = /[\\d.,]+[KkMm]?\\s*likes?/;
-        const isBlankField = (value) => Array.isArray(value) ? value.length === 0 : !String(value ?? "").trim() || staleTitle.test(String(value));
         // A replacing import takes the old recipe's place, and any prerequisite that named the old id. No recipe can name itself as its prerequisite.
         const moveRecipe = (oldId, newId) => {{
           if (oldId === newId) return;
@@ -1522,6 +1550,51 @@ def render_html(
           }});
           if (!state.order.includes(newId)) state.order.push(newId);
         }};
+        const joinedCaptionText = {t.js('caption_joined_too_long')}.replace("{{limit}}", captionLimit);
+        const postShortcode = (url) => (/instagram\\.com\\/(?:p|reels?)\\/([^/?#]+)/.exec(url || "") || [])[1] || "";
+        // Checked before any request, so a joined caption that is too long sends nothing. The imported id is the post's shortcode.
+        const joinedCaptionTooLong = (recipe, shortcode, replacesId) => {{
+          if (!shortcode) return false;
+          const preview = {{ ...recipe, id: shortcode }};
+          setCaption(preview, state.overrides[shortcode]?.caption, recipe.caption || captions[replacesId]);
+          return (preview.caption || "").length > captionLimit;
+        }};
+        // Saves the edits of an import. With ``replacesId``, the same request makes the server move that manual recipe's
+        // dates and rating and delete it, so a failed save leaves it as it was. Its card stays until the save worked.
+        const storeImported = async (key, replacesId, data, recipe) => {{
+          adoptCaption(data);
+          const replaced = !!replacesId && replacesId !== data.id;
+          const updated = {{ ...recipe, id: data.id, source: data.source || recipe.source || "unknown", sourceName: data.sourceName || "" }};
+          const onScreen = () => openDialog().open && recipeKey() === key;
+          const fail = (text) => {{
+            if (onScreen()) {{ unlockEditor(); showSaveStatus(saveStatus, text); return; }}
+            persistenceStatus.hidden = false;
+            persistenceStatus.textContent = text;
+          }};
+          if (replaced) setCaption(updated, state.overrides[data.id]?.caption, recipe.caption || captions[replacesId]);
+          if ((updated.caption || "").length > captionLimit) {{ fail(joinedCaptionText); return; }}
+          state.overrides[data.id] = updated;
+          if (replaced) {{
+            // No page control may write the old id again while the replacement is being saved.
+            replacedIds.add(replacesId);
+            moveRecipe(replacesId, data.id);
+            if (new URLSearchParams(location.search).get("recipe") === replacesId) {{ history.replaceState(null, "", "index.html"); pushedRecipeUrl = false; }}
+          }}
+          if (!state.order.includes(data.id)) state.order.push(data.id);
+          const status = onScreen() ? saveStatus : persistenceStatus;
+          if (status === persistenceStatus) persistenceStatus.hidden = false;
+          if (!await save(status, replaced ? {{ id: replacesId, by: data.id }} : undefined)) {{
+            replacedIds.delete(replacesId);
+            const text = status.textContent;
+            if (status === saveStatus) saveStatus.textContent = "";
+            fail(text);
+            return;
+          }}
+          persistenceStatus.hidden = true;
+          if (replaced) gridCard(replacesId)?.remove();
+          // Another recipe is open: wait until it closes. Otherwise reload now.
+          if (openDialog().open && recipeKey() !== key) {{ reloadAfterEditor = key; reloadWhenEditorCloses(); }} else {{ reloadWanted = key; reloadWhenBackDone(); }}
+        }};
         const reimportSource = async (fullSearch = false) => {{
           const url = sourceUrlInput.value.trim();
           if (!url) return;
@@ -1529,9 +1602,14 @@ def render_html(
           const key = recipeKey();
           if (refreshing.has(key)) return;
           const body = {{ url }};
+          let replacesId = "";
           const card = id ? grid.querySelector(`[data-recipe-id="${{CSS.escape(id)}}"]`) : null;
           if (card && recipeFromCard(card).added_via === "manual") {{
-            body.replaces = id;
+            replacesId = id;
+          }}
+          if (replacesId && joinedCaptionTooLong(recipeFromCard(card), postShortcode(url), replacesId)) {{
+            saveStatus.textContent = joinedCaptionText;
+            return;
           }}
           if (fullSearch) body.fullSearch = true;
           refreshing.set(key, fullSearch);
@@ -1547,32 +1625,8 @@ def render_html(
             }});
             if (!resp.ok) {{ failure = await importFailureText(resp); throw new Error(); }}
             const data = await resp.json();
-            const parsed = await adoptImportedFields(data);
             // Merge into the recipe as it is saved now, so notes or a prerequisite changed meanwhile are kept.
-            const existingRecipe = id ? recipeFromCard(gridCard(id)) : {{}};
-            const replaced = body.replaces && body.replaces !== data.id;
-            // A replacing import keeps the user's own fields; the caption only fills the blank ones.
-            const fields = replaced ? Object.fromEntries(Object.entries(parsed).filter(([key]) => isBlankField(existingRecipe[key]))) : parsed;
-            const updated = {{ ...existingRecipe, ...fields, id: data.id, source: data.source || "unknown", sourceName: data.sourceName || "" }};
-            state.overrides[data.id] = updated;
-            if (replaced) {{
-              // The old id is gone: no page control may write it again before the reload.
-              replacedIds.add(id);
-              gridCard(id)?.remove();
-              moveRecipe(id, data.id);
-              if (new URLSearchParams(location.search).get("recipe") === id) {{ history.replaceState(null, "", "index.html"); pushedRecipeUrl = false; }}
-            }}
-            if (!state.order.includes(data.id)) state.order.push(data.id);
-            // The recipe's own editor or popup is on screen: reload once saved. Another recipe is open: wait until it closes.
-            if (openDialog().open && recipeKey() === key) {{
-              if (await save(saveStatus)) {{ reloadWanted = key; reloadWhenBackDone(); }} else unlockEditor();
-            }} else {{
-              persistenceStatus.hidden = false;
-              if (await save(persistenceStatus)) {{
-                persistenceStatus.hidden = true;
-                if (openDialog().open) {{ reloadAfterEditor = key; reloadWhenEditorCloses(); }} else {{ reloadWanted = key; reloadWhenBackDone(); }}
-              }}
-            }}
+            await storeImported(key, replacesId, data, id ? recipeFromCard(gridCard(id)) : {{}});
             refreshing.delete(key);
           }} catch {{
             refreshing.delete(key);
