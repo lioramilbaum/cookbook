@@ -54,24 +54,143 @@ def test_headerless_hebrew_caption():
     assert result.instructions
 
 
+def _parse_line(line):
+    result = parse_caption(f"Ingredients:\n{line}\n\nInstructions:\nMix well")
+    return [(ing["amount"], ing["name"]) for ing in result.ingredients]
+
+
 @pytest.mark.parametrize(
-    "line,expected_amount,expected_name",
+    "line,amount,name",
     [
-        ("2 cups flour", "2", "flour"),
-        ("1/2 cup sugar", "1/2 cup", "sugar"),
-        ("3 eggs", "3", "eggs"),
-        ("1 tablespoon salt", "1 tablespoon", "salt"),
-        ("- 5 ripe peaches", "5", "peaches"),
+        # Ranges keep the whole range and its unit as the amount
+        ("3-4 ביצים קשות", "3-4", "ביצים קשות"),
+        ("4-6 כפות שמן זית", "4-6 כפות", "שמן זית"),
+        ("כ- 2 כוסות שעועית ירוקה טריה", "כ- 2 כוסות", "שעועית ירוקה טריה"),
+        ("כ-2 כוסות קמח", "כ-2 כוסות", "קמח"),
+        ("3–4 ביצים", "3–4", "ביצים"),
+        ("3 - 4 eggs", "3 - 4", "eggs"),
+        ("- 3-4 eggs", "3-4", "eggs"),
+        ("1. 3-4 eggs", "3-4", "eggs"),
+        ("1-2 cups flour", "1-2 cups", "flour"),
+        ("1 1/2-2 cups sugar", "1 1/2-2 cups", "sugar"),
+        ("2 וחצי-3 כוסות קמח", "2 וחצי-3 כוסות", "קמח"),
+        ("שתיים-שלוש ביצים", "שתיים-שלוש", "ביצים"),
+        ("200-250 גר' חמאה", "200-250 גר'", "חמאה"),
+        ("3-4 eggs - beaten", "3-4", "eggs - beaten"),
+        ("eggs - 3-4", "3-4", "eggs"),
+        ("שמן זית - 4-6 כפות", "4-6 כפות", "שמן זית"),
+        # Units are matched only as whole words
+        ("2 cups flour", "2 cups", "flour"),
+        ("200 grams butter", "200 grams", "butter"),
+        ("3 tablespoons oil", "3 tablespoons", "oil"),
+        ("2 כוסות קמח", "2 כוסות", "קמח"),
+        ("מלח גס", "", "מלח גס"),
+        ("2 מלפפונים חמוצים קוביות", "2", "מלפפונים חמוצים קוביות"),
+        ("2 carrots", "2", "carrots"),
+        ("2 lemons", "2", "lemons"),
+        ("4 garlic cloves", "4", "garlic cloves"),
+        ("2 large eggs", "2", "large eggs"),
+        ("flour - 2 cups", "2 cups", "flour"),
+        ("קמח - 2 כוסות", "2 כוסות", "קמח"),
+        ("קמח - מלא", "", "קמח - מלא"),
+        ("butter - cold", "", "butter - cold"),
+        ("שלושה תפוחים", "שלושה", "תפוחים"),
+        ("כוסות קמח", "כוסות", "קמח"),
+        ("garlic", "", "garlic"),
+        ("2 ג'ינג'ר", "2", "ג'ינג'ר"),
+        ("3 שלגונים", "3", "שלגונים"),
+        ("2 צרורות פטרוזיליה", "2 צרורות", "פטרוזיליה"),
+        ("פטרוזיליה - 2 צרורות", "2 צרורות", "פטרוזיליה"),
+        ("2 pinches salt", "2 pinches", "salt"),
+        ("cloves", "", "cloves"),
+        ("2 cloves", "2", "cloves"),
+        ("garlic - 3 cloves", "3 cloves", "garlic"),
+        ("garlic - cloves", "", "garlic - cloves"),
+        ("3-4 cups: flour", "3-4 cups", "flour"),
+        ("3-4 - eggs", "3-4", "eggs"),
+        ("1 cup: sugar", "1 cup", "sugar"),
+        ("1 cup - sugar", "1 cup", "sugar"),
+        ("1 tsp. salt", "1 tsp", "salt"),
+        ("1 tbsp. oil", "1 tbsp", "oil"),
+        ("2 oz. cheese", "2 oz", "cheese"),
+        ("1 lb. beef", "1 lb", "beef"),
+        ("1-2 tsp. salt", "1-2 tsp", "salt"),
+        ("2 ליטרים חלב", "2 ליטרים", "חלב"),
+        ("3 שיניים שום", "3 שיניים", "שום"),
+        ("2 ענפים תימין", "2 ענפים", "תימין"),
+        ("2 נתחים עוף", "2 נתחים", "עוף"),
+        ("2 נתחי סלמון", "2 נתחי", "סלמון"),
+        ("1 קילוגרם בשר", "1 קילוגרם", "בשר"),
+        ("2 tbsps oil", "2 tbsps", "oil"),
+        ("3 tsps sugar", "3 tsps", "sugar"),
+        ("2 handfuls nuts", "2 handfuls", "nuts"),
+        ("כ-3-4 ביצים", "כ-3-4", "ביצים"),
+        ("כ-2-3 כוסות קמח", "כ-2-3 כוסות", "קמח"),
+        ("1 1/2 - 2 כוסות קמח", "1 1/2 - 2 כוסות", "קמח"),
+        ("• (לקישוט)", "", "לקישוט"),
     ],
 )
-def test_ingredient_line_parsing(line, expected_amount, expected_name):
-    """Parametrized test for ingredient line parsing."""
-    caption = f"Ingredients:\n{line}\n\nInstructions:\nMix well"
-    result = parse_caption(caption)
-    assert len(result.ingredients) > 0
-    ing = result.ingredients[0]
-    assert expected_amount in ing["amount"] or ing["amount"].startswith(expected_amount)
-    assert expected_name.lower() in ing["name"].lower()
+def test_ranges_and_whole_word_units(line, amount, name):
+    """Ranges and units that were cut or dropped before now parse with exact values."""
+    assert _parse_line(line) == [(amount, name)]
+
+
+@pytest.mark.parametrize(
+    "line,amount,name",
+    [
+        ("1 cup sugar", "1 cup", "sugar"),
+        ("1/2 cup sugar", "1/2 cup", "sugar"),
+        ("2,5 kg potatoes", "2,5 kg", "potatoes"),
+        ("1 tablespoon salt", "1 tablespoon", "salt"),
+        ("200 g butter", "200 g", "butter"),
+        ("2 c milk", "2 c", "milk"),
+        ("3 eggs", "3", "eggs"),
+        ("1. 3 eggs", "3", "eggs"),
+        ("- 5 ripe peaches", "5", "ripe peaches"),
+        ("1 cup all-purpose flour", "1 cup", "all-purpose flour"),
+        ("3 eggs - beaten", "3", "eggs - beaten"),
+        ("butter: 200 g", "200 g", "butter"),
+        ("2 eggs - 100 g", "100 g", "2 eggs"),
+        ("salt to taste", "to taste", "salt"),
+        ("2 כפות שמן", "2 כפות", "שמן"),
+        ("200 גר' חמאה", "200 גר'", "חמאה"),
+        ("200 גר'חמאה", "200 גר'", "חמאה"),
+        ("200 ג' חמאה", "200 ג'", "חמאה"),
+        ('1 ק"ג קמח', '1 ק"ג', "קמח"),
+        ("250 מ״ל חלב", '250 מ"ל', "חלב"),
+        ("½ כוס מלח", "½ כוס", "מלח"),
+        ("חצי כוס שמן", "חצי כוס", "שמן"),
+        ("שלוש ביצים", "שלוש", "ביצים"),
+        ("חמישה עגבניות", "חמישה", "עגבניות"),
+        ("1 כוס וחצי קמח", "1 כוס וחצי", "קמח"),
+        ("1 כף של סוכר", "1 כף של", "סוכר"),
+        ("כוס וחצי חלב", "כוס וחצי", "חלב"),
+        ("קורט מלח", "קורט", "מלח"),
+        ("גר' קמח", "גר'", "קמח"),
+        ("סוכר - 1 כוס", "1 כוס", "סוכר"),
+        ("סוכר - חצי כוס", "חצי כוס", "סוכר"),
+        ("מלח - קורט", "קורט", "מלח"),
+        ("flour - 200 g.", "200 g", "flour"),
+    ],
+)
+def test_ingredient_line_parsing(line, amount, name):
+    """Lines that parse correctly today keep the same exact amount and name."""
+    assert _parse_line(line) == [(amount, name)]
+
+
+@pytest.mark.parametrize(
+    "line,amount,name",
+    [
+        ("1. מלח גס", "", "מלח גס"),
+        ("2. eggs", "", "eggs"),
+        ("2) eggs", "", "eggs"),
+        ("1. סוכר - 1 כוס", "1 כוס", "סוכר"),
+        ("1. (לקישוט)", "", "לקישוט"),
+    ],
+)
+def test_line_numbering_is_not_a_quantity(line, amount, name):
+    """A "1." or "2)" prefix is numbering, not an amount."""
+    assert _parse_line(line) == [(amount, name)]
 
 
 def test_english_ingredients():

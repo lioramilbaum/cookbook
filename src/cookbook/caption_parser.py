@@ -176,37 +176,69 @@ def _extract_trailing_parenthesis(line: str) -> tuple[str, str]:
     return line, ""
 
 
+# A word has to end where the match ends, so "cup" does not match the start of "cups".
+# Not \b: it fails after a unit that ends in a quote mark, such as ג'.
+_WORD_END = r"(?!\w)"
+
+# Hebrew and English units. גר' is matched even with no space after it; no word starts with it.
+# ג' needs the word end, because of ג'ינג'ר.
+_UNIT = rf"(?:גר'|(?:כוס|כוסות|כף|כפות|כפית|כפיות|גרם|ג'|ק\"ג|קילו|קילוגרם|קג|מ\"ל|מל|ליטר|ליטרים|יחידה|יחידות|חבילה|חבילות|שקית|שקיות|קופסה|קופסת|פחית|צרור|צרורות|שן|שיני|שיניים|ענף|ענפי|ענפים|קורט|חופן|פרוסה|פרוסות|מקל|מקלות|אגודה|נתח|נתחי|נתחים|cup|cups|c|tbsp|tbsps|tablespoon|tablespoons|tsp|tsps|teaspoon|teaspoons|g|gr|gram|grams|kg|ml|l|liter|liters|litre|litres|oz|ounce|ounces|lb|lbs|pound|pounds|pinch|pinches|clove|cloves|can|cans|package|packages|stick|sticks|slice|slices|handful|handfuls){_WORD_END})"
+
+# Number patterns
+_NUMBER = r"(?:\d+(?:[.,/]\d+)?(?:½|⅓|⅔|¼|¾|⅛)?|[½⅓⅔¼¾⅛]|\d+[½⅓⅔¼¾⅛])"
+_HEBREW_NUMBER = rf"(?:(?:חצי|רבע|שליש|אחד|אחת|שני|שתי|שניים|שתיים|שלוש|שלושה|שלושת|ארבע|ארבעה|ארבעת|חמש|חמישה|שש|שישה|שבע|שבעה|שמונה|תשע|תשעה|עשר|עשרה){_WORD_END})"
+
+_AND_PART = rf"(?:\s+(?:וחצי|ורבע){_WORD_END})?"
+_AFTER_NUMBER = rf"(?:\s+{_UNIT})?{_AND_PART}(?:\s+של{_WORD_END})?"
+
+# A range (3-4, 3 – 4, 1 1/2-2) or an approximate quantity (כ-2, כ- 2, כ-3-4)
+_DASH = r"\s*[-–—־]\s*"
+_RANGE_END = rf"(?:\d+\s+(?:\d+/\d+|[½⅓⅔¼¾⅛])|{_NUMBER}|{_HEBREW_NUMBER}){_AND_PART}"
+_RANGE = rf"(?:{_RANGE_END}{_DASH}{_RANGE_END}|כ{_DASH}{_RANGE_END}(?:{_DASH}{_RANGE_END})?)"
+
+
+def _parse_range(text: str) -> str:
+    """Extract a range or approximate quantity from the start of text, including its unit."""
+    match = re.match(rf"{_RANGE}{_AFTER_NUMBER}", text, re.IGNORECASE)
+    return match.group(0).strip() if match else ""
+
+
 def _parse_quantity(text: str) -> str:
     """Extract a quantity from the start of text, including unit words and modifiers."""
     if not text:
         return ""
 
-    # Hebrew and English units
-    units = r"(?:כוס|כוסות|כף|כפות|כפית|כפיות|גרם|גר'|ג'|ק\"ג|קילו|קג|מ\"ל|מל|ליטר|יחידה|יחידות|חבילה|חבילות|שקית|שקיות|קופסה|קופסת|פחית|צרור|שן|שיני|ענף|ענפי|קורט|חופן|פרוסה|פרוסות|מקל|מקלות|אגודה|נתח|cup|cups|c|tbsp|tablespoon|tablespoons|tsp|teaspoon|teaspoons|g|gr|gram|grams|kg|ml|l|liter|liters|litre|litres|oz|ounce|ounces|lb|lbs|pound|pounds|pinch|clove|cloves|can|cans|package|packages|stick|sticks|slice|slices|handful)"
+    # A range comes first, or only its first number would match
+    amount = _parse_range(text)
+    if amount:
+        return amount
 
-    # Number patterns
-    numbers = r"(?:\d+(?:[.,/]\d+)?(?:½|⅓|⅔|¼|¾|⅛)?|[½⅓⅔¼¾⅛]|\d+[½⅓⅔¼¾⅛])"
-    hebrew_numbers = r"(?:חצי|רבע|שליש|אחד|אחת|שני|שתי|שניים|שתיים|שלוש|שלושה|שלושת|ארבע|ארבעה|ארבעת|חמש|חמישה|שש|שישה|שבע|שבעה|שמונה|תשע|תשעה|עשר|עשרה)"
-
-    # Try pattern: number/fraction + optional units + optional וחצי/ורבע + optional של
-    pattern1 = rf"^(?:{numbers})(?:\s+{units})?(?:\s+(?:וחצי|ורבע))?(?:\s+של)?"
-    match = re.match(pattern1, text, re.IGNORECASE)
-    if match:
-        return match.group(0).strip()
-
-    # Try pattern: Hebrew number + optional units + optional וחצי/ורבע + optional של
-    pattern2 = rf"^(?:{hebrew_numbers})(?:\s+{units})?(?:\s+(?:וחצי|ורבע))?(?:\s+של)?"
-    match = re.match(pattern2, text, re.IGNORECASE)
+    # Try pattern: number/fraction or Hebrew number + optional units + optional וחצי/ורבע + optional של
+    match = re.match(rf"(?:{_NUMBER}|{_HEBREW_NUMBER}){_AFTER_NUMBER}", text, re.IGNORECASE)
     if match:
         return match.group(0).strip()
 
     # Fallback: check if text starts with just a unit word (e.g., "כוס וחצי חלב")
-    pattern3 = rf"^{units}(?:\s+(?:וחצי|ורבע|של))?"
-    match = re.match(pattern3, text, re.IGNORECASE)
+    match = re.match(rf"{_UNIT}(?:\s+(?:וחצי|ורבע|של){_WORD_END})?", text, re.IGNORECASE)
     if match:
         return match.group(0).strip()
 
     return ""
+
+
+def _split_leading_quantity(line: str) -> tuple[str, str]:
+    """Split a line into (amount, name) when it starts with a quantity."""
+    amount = _parse_quantity(line)
+    name = line[len(amount) :].strip()
+    if amount:
+        # Drop the separator left between the quantity and the name: "3-4 cups: flour", "1 tsp. salt"
+        name = re.sub(r"^(?:\.\s+|:\s*|[-–—]\s+)", "", name)
+    if not name:
+        # "cloves" with nothing after it is the spice, not a unit
+        match = re.search(r"\bcloves?$", amount, re.IGNORECASE)
+        if match:
+            return amount[: match.start()].strip(), match.group(0)
+    return amount, name
 
 
 def _parse_ingredient_line(line: str) -> dict[str, str]:
@@ -217,21 +249,17 @@ def _parse_ingredient_line(line: str) -> dict[str, str]:
     """
     line = line.strip()
 
-    # Handle parenthesis-only lines
-    if re.match(r"^\s*\([^)]*\)\s*$", line):
-        inner = re.sub(r"[()]+", "", line).strip()
-        return {"name": inner[:120], "amount": "", "varieties": ""}
-
     # Strip leading bullets and emoji (but keep parenthesis for later)
     line = _remove_emoji(line)
     line = re.sub(r"^[\s\-•*–]+", "", line)
 
-    # Strip ^\d+[.)]\s+ numbering only if what follows starts with a quantity
-    match = re.match(r"^(\d+[.)]\s+)", line)
-    if match:
-        rest = line[len(match.group(1)) :]
-        if _parse_quantity(rest):
-            line = rest
+    # Strip "1. " / "2) " numbering, which is never an amount
+    line = re.sub(r"^\d+[.)]\s+", "", line)
+
+    # Handle parenthesis-only lines
+    if re.match(r"^\s*\([^)]*\)\s*$", line):
+        inner = re.sub(r"[()]+", "", line).strip()
+        return {"name": inner[:120], "amount": "", "varieties": ""}
 
     # Extract trailing (…) as varieties
     line, varieties = _extract_trailing_parenthesis(line)
@@ -239,26 +267,22 @@ def _parse_ingredient_line(line: str) -> dict[str, str]:
     amount = ""
     name = line
 
-    # Check for ` - QTY` or `: QTY` pattern
-    dash_match = re.search(r"(.+?)\s*[-:]\s*(.+)$", line)
+    # Check for ` - QTY` or `: QTY` pattern, unless the dash belongs to a range at the start
+    dash_match = None if _parse_range(line) else re.search(r"(.+?)\s*[-:]\s*(.+)$", line)
     if dash_match:
         potential_name = dash_match.group(1).strip()
         potential_amount = dash_match.group(2).strip()
         parsed_amount = _parse_quantity(potential_amount)
-        if parsed_amount:
+        # A lone "cloves" after the dash is the spice name, not a quantity
+        if parsed_amount and not re.fullmatch(r"cloves?", parsed_amount, re.IGNORECASE):
             name = potential_name
             amount = parsed_amount
         else:
-            # No quantity after dash, treat whole line as name
-            name = line
-            amount = _parse_quantity(line)
-            if amount:
-                name = line[len(amount) :].strip()
+            # No quantity after dash, so it is not a separator
+            amount, name = _split_leading_quantity(line)
     else:
         # Try to extract quantity from start
-        amount = _parse_quantity(line)
-        if amount:
-            name = line[len(amount) :].strip()
+        amount, name = _split_leading_quantity(line)
 
     # Handle "לפי הטעם" / "לפי הצורך" / "to taste" / "as needed"
     if re.search(r"(לפי\s+(?:הטעם|הצורך)|to\s+taste|as\s+needed)", name, re.IGNORECASE):
