@@ -198,9 +198,11 @@ def test_saving_existing_custom_instagram_recipe_triggers_import_and_updates_sou
     )
     current_state = [{"overrides": {}, "custom": []}]
     import_calls = []
+    puts = []
 
     def recipe_state(route):
         if route.request.method == "PUT":
+            puts.append(route.request.post_data_json)
             current_state[0] = route.request.post_data_json["state"]
             route.fulfill(json={"revision": 2})
         else:
@@ -219,10 +221,12 @@ def test_saving_existing_custom_instagram_recipe_triggers_import_and_updates_sou
     page.locator("#recipe-title").wait_for()
     assert page.locator("#recipe-title").input_value() == "Reel Recipe"
 
-    with page.expect_navigation(timeout=8000):
+    # The replacement reloads the page; expect_navigation would also fire on the earlier history.replaceState.
+    with page.expect_event("load", timeout=8000):
         page.locator("#recipe-form button[type=submit]").click()
 
-    assert import_calls == [{"url": "https://www.instagram.com/reel/SomeShortcode/", "replaces": custom_id}]
+    assert import_calls == [{"url": "https://www.instagram.com/reel/SomeShortcode/"}]
+    assert puts[-1]["replaces"] == {"id": custom_id, "by": "SomeShortcode"}
     saved = current_state[0]
     assert not any(r["id"] == custom_id for r in saved.get("custom", []))
     assert "SomeShortcode" in saved.get("overrides", {})

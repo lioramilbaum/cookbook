@@ -70,6 +70,9 @@ class RecipeDataTests(unittest.TestCase):
         )
         self.assertEqual(_title_for_recipe(make_recipe(title="", caption=" \n "), {}), "")
 
+    def test_caption_title_is_cut_to_the_title_limit(self) -> None:
+        self.assertEqual(_title_for_recipe(make_recipe(title="", caption="א" * 200), {}), "א" * 160)
+
 
 class RenderHtmlTests(unittest.TestCase):
     def test_renders_base_recipe_data_as_json(self) -> None:
@@ -104,6 +107,30 @@ class RenderHtmlTests(unittest.TestCase):
 
         self.assertIn(f"const baseRecipes = [{expected_script_data}]", document)
         self.assertNotIn('<hot>', document)
+
+    def test_captions_are_kept_out_of_base_recipes_and_escaped(self) -> None:
+        recipe = make_recipe(caption="First\r\n<b>x</b> </script>")
+
+        document = render_html([recipe], "favicon.svg")
+
+        captions_line = re.search(r"const captions = Object.assign\(Object.create\(null\), (.*)\);\n", document).group(1)
+        base_line = re.search(r"const baseRecipes = (.*);\n", document).group(1)
+        self.assertEqual(json.loads(captions_line), {recipe.id: recipe.caption})
+        self.assertNotIn("</script>", captions_line)
+        self.assertNotIn("<b>", captions_line)
+        self.assertNotIn("First", base_line)
+        self.assertIn("const captionLimit = 10000;", document)
+
+    def test_caption_field_has_no_maxlength(self) -> None:
+        document = render_html([make_recipe()], "favicon.svg")
+
+        field = re.search(r'<textarea id="recipe-caption"[^>]*>', document).group(0)
+        self.assertNotIn("maxlength", field)
+
+    def test_notes_page_keeps_captions_out_of_base_recipes(self) -> None:
+        document = render_notes_html([make_recipe(caption="Original caption")], "favicon.svg")
+
+        self.assertNotIn("Original caption", document)
 
     def test_blank_recipe_url_yields_no_recipe_links(self) -> None:
         document = render_html([make_recipe(recipe_url="")], "favicon.svg")

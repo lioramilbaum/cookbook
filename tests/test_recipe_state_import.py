@@ -68,6 +68,26 @@ def test_import_preserves_complete_state_and_source(importer):
     assert source.read_text(encoding="utf-8") == original
 
 
+def test_import_keeps_a_caption_edit_unchanged(importer):
+    source, factory = importer
+    state = {
+        "overrides": {"post": {"caption": "My edit\n\nSecond line", "notes": "Family recipe"}},
+        "custom": [],
+        "order": ["post"],
+    }
+    with session_scope(factory) as session:
+        session.add(Recipe(
+            id="post", image_url="", caption="Instagram original", timestamp_utc="2026-01-01T00:00:00Z",
+            title="", recipe_url="", recipe_name="", source="lizapanelim",
+            source_name="", added_via="instagram",
+        ))
+
+    source.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+    recipe_state_import.main()
+
+    assert load_recipe_state(factory) == {"revision": 1, "state": state}
+
+
 @pytest.mark.parametrize("content", [None, b"\xff", b"{", b"[]", b'{"overrides":{},"custom":[{}]}'])
 def test_invalid_input_never_initializes_state(importer, content):
     source, factory = importer

@@ -56,8 +56,9 @@ To revoke it, do one of the following in Meta's business settings:
 1. Reads the token from `.env`.
 2. Looks up the Instagram account the token belongs to.
 3. Reads the configured profile's posts, 50 per page, newest first.
-4. For each post not already in the cookbook: saves it, then downloads its photo and
-   fills the recipe fields from the caption.
+4. For each post not already in the cookbook: saves it with its caption exactly as Instagram
+   returns it, then downloads its photo. Meta's API leaves out the "@" in the account name for
+   accounts you do not manage.
 5. Saves each post as it goes, so a stop loses at most the post in progress. The next
    run imports whatever is still missing; after a stop that saved a new post, it walks
    the whole profile once more (see [Early stop](#early-stop)).
@@ -85,8 +86,8 @@ Posts stored during the run do not count, so a run never stops because of its ow
   flag as it was, so the next run can still stop early. Once the flag is on again, a run
   with nothing new reads one page.
 - Posts that cannot be used (for example, a permalink that is not recognized) neither stop
-  a run nor block the flag. Hidden posts count as stored. A photo or caption that fails
-  does not block the flag either, because the post is stored.
+  a run nor block the flag. Hidden posts count as stored. A photo that fails does not block
+  the flag either, because the post is stored.
 - Limitations: a post that reappears deep in the profile, for example one that was
   unarchived, is not found by later runs. Import by URL still finds it. If a run reaches
   the end of the profile having reviewed fewer posts than the reported total, the flag

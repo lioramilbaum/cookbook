@@ -16,6 +16,10 @@ from .models import Post, Recipe
 LIZAPANELIM_HOST = "lizapanelim.com"
 
 
+class ReplacementMissing(Exception):
+    """The imported recipe that should replace a manual one is not stored."""
+
+
 def _is_lizapanelim_url(url: str) -> bool:
     """A recipe link counts as hers if it has no host (a local page) or is on her domain."""
 
@@ -118,14 +122,24 @@ def delete_manual_recipe(factory: sessionmaker[Session], recipe_id: str) -> bool
         return True
 
 
-def replace_manual_with_import(factory: sessionmaker[Session], old_id: str, new_recipe_id: str) -> None:
-    """Move made-dates and rating to an import, then delete the replaced manual recipe."""
+def replace_manual_with_import(session: Session, old_id: str, new_recipe_id: str) -> None:
+    """Move made-dates and rating to an import, then delete the replaced manual recipe.
+
+    Runs in the caller's transaction, so it is undone together with the caller's other changes.
+    """
     from .made_date_repository import move_made_dates
     from .rating_repository import move_rating
 
-    with session_scope(factory) as session:
-        move_made_dates(session, old_id, new_recipe_id)
-        move_rating(session, old_id, new_recipe_id)
-        recipe = session.get(Recipe, old_id)
-        if recipe is not None:
-            session.delete(recipe)
+    # Locked first, so a date or rating added meanwhile is either moved too or refused.
+    old = session.get(Recipe, old_id, with_for_update=True)
+    if old is None:
+        return  # Already replaced or deleted; there is nothing left to move.
+    if old.added_via != "manual":
+        raise ValueError("Only a manual recipe can be replaced.")
+    new = session.get(Recipe, new_recipe_id, with_for_update=True)
+    if new is None or new.added_via != "instagram":
+        raise ReplacementMissing("The imported recipe no longer exists.")
+    move_made_dates(session, old_id, new_recipe_id)
+    move_rating(session, old_id, new_recipe_id)
+    session.flush()  # The moved rows go first; deleting the recipe would cascade to them.
+    session.delete(old)

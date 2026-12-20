@@ -334,28 +334,37 @@ def test_sleeps_between_photo_downloads_only(root, factory, fetched):
     assert sleeps == [_PACING, _PACING]
 
 
-def test_caption_fields_fill_the_override(root, factory, fetched):
+def test_import_stores_the_caption_exactly_and_leaves_the_state_alone(root, factory, fetched):
     with session_scope(factory) as session:
         session.add(RecipeState(id=1, revision=1, payload={"overrides": {}, "custom": []}))
-    caption = "עוגת שוקולד\n\nמצרכים:\n2 כוסות קמח\n1 כוס סוכר\n\nאופן ההכנה:\nערבבו הכל"
+    caption = (
+        "  עוגת שוקולד  \r\n\r\n  מצרכים: 2 כוסות קמח #baking https://example.com/r?a=1&b=2\r\n"
+        "\u200d\U0001F469\u200d\U0001F373 \u200f\u2067RTL\u2069 <b>bold</b> </script>\r\n  "
+    )
     _run(root, factory, FakeGraph([make_item(1, caption=caption)]))
 
+    with factory() as session:
+        stored = session.get(Recipe, "Sc0001").caption
     state = load_recipe_state(factory)
-    assert state["revision"] == 2
-    override = state["state"]["overrides"]["Sc0001"]
-    assert override.get("title") or override.get("ingredients") or override.get("instructions")
+    assert stored == caption
+    assert state["revision"] == 1
+    assert state["state"]["overrides"] == {}
 
 
-def test_caption_error_does_not_fail_the_import(root, factory, fetched, monkeypatch):
-    def raise_error(*args, **kwargs):
-        raise RuntimeError("simulated parsing error")
+def test_url_import_replaces_the_original_caption_and_leaves_the_state_alone(root, factory, fetched):
+    with session_scope(factory) as session:
+        session.add(RecipeState(id=1, revision=1, payload={"overrides": {}, "custom": []}))
+    _seed_recipe(factory, "Sc0002")
 
-    monkeypatch.setattr(post_import_job, "populate_recipe_from_caption", raise_error)
+    import_post_by_url(root, factory, "https://www.instagram.com/p/Sc0002/",
+                       transport=FakeGraph([make_item(n, caption=f"Caption {n}") for n in range(1, 3)]))
 
-    run, _, _ = _run(root, factory, FakeGraph([make_item(1)]))
-
-    assert run.imported == 1
-    assert run.stopped == ""
+    with factory() as session:
+        stored = session.get(Recipe, "Sc0002").caption
+    state = load_recipe_state(factory)
+    assert stored == "Caption 2"
+    assert state["revision"] == 1
+    assert state["state"]["overrides"] == {}
 
 
 def test_report_lines_are_counters_codes_or_fixed_texts_only(root, factory, fetched):

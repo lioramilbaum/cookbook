@@ -130,6 +130,7 @@ def test_user_content_uses_automatic_direction() -> None:
         'input.dir = "auto"',
         'id="recipe-title" type="text" maxlength="160" dir="auto"',
         'id="recipe-instructions" maxlength="10000" dir="auto"',
+        '<textarea id="recipe-caption" dir="auto"></textarea>',
         'id="recipe-type" type="text" role="combobox"',
     ):
         assert fragment in cookbook, fragment
@@ -150,3 +151,9 @@ def test_every_import_status_and_reason_the_server_can_send_is_translated() -> N
     for key, text in hebrew.items():
         if key.startswith(("import_", "reimport_source")):
             assert not re.search("[A-Za-z]", re.sub(r"\{\w+\}", "", text)), key
+
+
+def test_caption_strings_have_no_latin_text_outside_placeholders() -> None:
+    hebrew = LOCALES["he"].strings
+    for key in ("caption", "caption_placeholder", "caption_too_long", "caption_joined_too_long"):
+        assert not re.search("[A-Za-z]", re.sub(r"\{\w+\}", "", hebrew[key])), key

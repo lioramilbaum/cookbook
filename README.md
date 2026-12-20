@@ -25,8 +25,14 @@ header. The importer reads your profile through Meta's official Instagram Graph 
   after a stop that saved a new post, it walks the whole profile once more.
 - After a run that finishes without a stop and imports exactly one post, the page opens
   that recipe once, after the refresh. Otherwise the cookbook simply refreshes.
-- Pasting an Instagram link into a recipe fills it in only when the post belongs to the
-  configured profile. Other links are saved as manual recipes with their link.
+- Pasting an Instagram link into a recipe fills in a blank title and the photo only when the
+  post belongs to the configured profile. Other links are saved as manual recipes with their link.
+- The recipe's Instagram caption is shown as written in the recipe form and can be edited there.
+  Refresh updates the original caption but keeps your edit. Clearing the caption field and
+  saving shows the original again.
+- A manual recipe is replaced by its Instagram import only once everything is saved. If saving
+  fails, the manual recipe stays as it was; the imported recipe may appear next to it until you
+  save again.
 - That search stops early at a page of already-stored posts, so a link to a post that is not
   among the newest posts can be reported as not found. The editor then offers "Search the
   whole profile". That full search can take a few minutes and use up Instagram's hourly

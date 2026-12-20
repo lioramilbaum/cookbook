@@ -23,14 +23,14 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 from cookbook import instagram_api, recipe_photo_fetch, server
-from cookbook.caption_parser import parse_caption
 from cookbook.database import Base, session_scope
 from cookbook.i18n import Translator
 from cookbook.models import Post, Recipe
 from cookbook.post_repository import load_recipes
 from cookbook.profile_import_repository import set_backfill_complete
+from cookbook.rating_repository import get_rating, set_rating
 from cookbook.recipe_state_repository import load_recipe_state, save_recipe_state
-from cookbook.site_pages import render_html
+from cookbook.site_pages import render_html, render_notes_html
 
 BASE = "http://cookbook.test"
 DEEP = "https://www.instagram.com/p/Sc0101/"
@@ -282,8 +282,8 @@ def test_refresh_of_a_manual_recipe_full_searches_with_replaces_and_replaces_it(
         page.locator("#full-search").click()
 
     assert served.imports == [
-        {"url": DEEP, "replaces": "m1"},
-        {"url": DEEP, "replaces": "m1", "fullSearch": True},
+        {"url": DEEP},
+        {"url": DEEP, "fullSearch": True},
     ]
     with factory() as session:
         assert session.get(Recipe, "m1") is None
@@ -367,7 +367,7 @@ def test_refresh_locks_the_editor_until_it_finishes_and_cancel_still_works(page,
 
     page.locator("#cancel-recipe").click()
     page.wait_for_function("!document.getElementById('recipe-dialog').open")
-    assert served.imports == [{"url": TOP, "replaces": "m1"}]
+    assert served.imports == [{"url": TOP}]
 
 
 def test_late_lookup_clears_loading_text_when_the_link_becomes_empty(page, root, factory, monkeypatch):
@@ -579,8 +579,8 @@ def test_a_failed_refresh_unlocks_the_editor_and_full_search_runs_on_one_click(p
         page.locator("#full-search").click()
 
     assert served.imports == [
-        {"url": DEEP, "replaces": "m1"},
-        {"url": DEEP, "replaces": "m1", "fullSearch": True},
+        {"url": DEEP},
+        {"url": DEEP, "fullSearch": True},
     ]
     with factory() as session:
         assert session.get(Recipe, "m1") is None
@@ -639,8 +639,8 @@ def test_reopening_a_recipe_during_its_failed_refresh_unlocks_it_and_full_search
     with page.expect_navigation():
         page.locator("#full-search").click()
     assert served.imports == [
-        {"url": DEEP, "replaces": "m1"},
-        {"url": DEEP, "replaces": "m1", "fullSearch": True},
+        {"url": DEEP},
+        {"url": DEEP, "fullSearch": True},
     ]
 
 
@@ -767,7 +767,7 @@ def test_a_lookup_in_flight_when_refresh_is_clicked_does_not_fill_or_overwrite_t
     expect(page.locator("#recipe-title")).to_have_value("Pancakes")
     with page.expect_navigation():
         served.release(1)
-    assert served.imports[1] == {"url": ONE_MORE, "replaces": "m1"}
+    assert served.imports[1] == {"url": ONE_MORE}
 
 
 def test_a_failed_save_after_a_refresh_is_shown_on_the_page(page, root, factory, monkeypatch):
@@ -819,7 +819,9 @@ def test_a_failed_save_with_the_editor_open_shows_the_error_and_does_not_reload(
     expect(page.locator("#save-status")).to_have_text(TEXT.text("recipes_conflict"))
 
 
-PARSED_CAPTION = "Great Cake\n\nIngredients:\n2 cups flour\n3 eggs\n\nInstructions:\nMix and bake."
+CAPTION = "First line\r\n\r\n  Second line, 2 cups flour  \r\n#hashtag https://example.com/x <b>bold</b> </script>"
+CAPTION_LF = CAPTION.replace("\r\n", "\n")
+NEW_CAPTION = "Refreshed caption\nLine two"
 
 
 def _profile_with_caption(monkeypatch, caption: str) -> None:
@@ -828,29 +830,234 @@ def _profile_with_caption(monkeypatch, caption: str) -> None:
     monkeypatch.setattr(instagram_api, "_default_transport", FakeGraph(items))
 
 
-@pytest.mark.parametrize("title, kept", [("Pancakes", True), ("1,234 likes", False)], ids=["own-title", "stale-title"])
-def test_refresh_of_a_manual_recipe_keeps_its_own_fields_and_fills_only_the_blank_ones(page, root, factory, monkeypatch, title, kept):
+def _store_captioned(factory, caption: str, *, title: str = "Cake") -> None:
+    """A stored Instagram recipe, Sc0001, whose caption is kept exactly as given."""
+
+    with session_scope(factory) as session:
+        session.add(Post(shortcode="Sc0001", url=TOP, typename="GraphImage", is_video=False, is_recipe=True))
+        session.add(Recipe(id="Sc0001", image_url="", caption=caption, timestamp_utc="2026-12-01T00:00:00+00:00",
+                           title=title, source=USERNAME, added_via="instagram"))
+
+
+def _override(factory, recipe_id: str) -> dict:
+    return load_recipe_state(factory)["state"]["overrides"][recipe_id]
+
+
+def _stored_caption(factory, recipe_id: str) -> str:
+    with factory() as session:
+        return session.get(Recipe, recipe_id).caption
+
+
+def _wait_for_dialog_closed(page) -> None:
+    page.wait_for_function("!document.getElementById('recipe-dialog').open")
+
+
+def test_refresh_of_a_manual_recipe_keeps_its_own_fields_and_does_not_parse_the_caption(page, root, factory, monkeypatch):
     _store_posts(factory, range(2, 108))
-    _profile_with_caption(monkeypatch, PARSED_CAPTION)
+    _profile_with_caption(monkeypatch, CAPTION)
     _add_manual(factory, "m1", "Pancakes")
     save_recipe_state(factory, {"overrides": {"m1": {
-        "id": "m1", "sourceUrl": TOP, "title": title, "ingredients": [], "instructions": "  ",
+        "id": "m1", "sourceUrl": TOP, "title": "Pancakes", "ingredients": [], "instructions": "  ",
         "type": "Desserts", "notes": "my notes",
     }}, "custom": [], "order": ["Sc0002", "m1"]}, 0)
     _serve(page, root, factory)
     page.goto(f"{BASE}/index.html")
 
-    _open_card(page, title)
+    _open_card(page, "Pancakes")
     with page.expect_navigation():
         page.locator("#reimport-source").click()
 
-    parsed = parse_caption(PARSED_CAPTION).as_override()
-    imported = load_recipe_state(factory)["state"]["overrides"]["Sc0001"]
-    # The user's own title is kept; a stale "N likes" title counts as blank and takes the caption's.
-    assert imported["title"] == ("Pancakes" if kept else parsed["title"])
-    assert imported["ingredients"] == parsed["ingredients"]  # blank, so the caption fills it
-    assert imported["instructions"] == parsed["instructions"]  # blank, so the caption fills it
-    assert (imported["type"], imported["notes"]) == ("Desserts", "my notes")
+    imported = _override(factory, "Sc0001")
+    assert (imported["title"], imported["type"], imported["notes"]) == ("Pancakes", "Desserts", "my notes")
+    assert not imported.get("ingredients")
+    assert not imported.get("instructions", "").strip()
+    assert "caption" not in imported
+    assert _stored_caption(factory, "Sc0001") == CAPTION
+
+
+def test_the_popup_shows_the_caption_exactly_as_stored(page, root, factory):
+    _store_captioned(factory, CAPTION)
+    save_recipe_state(factory, {"overrides": {}, "custom": []}, 0)
+    _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    _open_popup(page, "Cake")
+    expect(page.locator("#recipe-caption")).to_have_value(CAPTION_LF)
+    assert page.evaluate("document.querySelectorAll('b').length") == 0
+
+
+@pytest.mark.parametrize("change", ["title", "type", "note"])
+def test_saving_without_touching_the_caption_stores_no_caption_edit(page, root, factory, change):
+    _store_captioned(factory, CAPTION)
+    save_recipe_state(factory, {"overrides": {}, "custom": []}, 0)
+    _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    if change == "note":
+        _open_popup(page, "Cake")
+        page.locator("#recipe-page .recipe-notes summary").click()
+        with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+            page.locator("#recipe-page-card .recipe-notes textarea").fill("A note")
+    else:
+        _open_card(page, "Cake")
+        page.locator("#recipe-title" if change == "title" else "#recipe-type").fill(
+            "Renamed" if change == "title" else "Desserts")
+        with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+            page.get_by_role("button", name="Save", exact=True).click()
+        _wait_for_dialog_closed(page)
+
+    assert "caption" not in _override(factory, "Sc0001")
+    assert _stored_caption(factory, "Sc0001") == CAPTION
+
+
+def test_an_edited_caption_shows_after_reload_and_the_original_stays(page, root, factory):
+    _store_captioned(factory, CAPTION)
+    save_recipe_state(factory, {"overrides": {}, "custom": []}, 0)
+    _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    _open_card(page, "Cake")
+    page.locator("#recipe-caption").fill("My version\nWith more")
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.get_by_role("button", name="Save", exact=True).click()
+    _wait_for_dialog_closed(page)
+    assert _override(factory, "Sc0001")["caption"] == "My version\nWith more"
+    assert _stored_caption(factory, "Sc0001") == CAPTION
+
+    page.goto(f"{BASE}/index.html")
+    _open_popup(page, "Cake")
+    expect(page.locator("#recipe-caption")).to_have_value("My version\nWith more")
+    page.locator("#recipe-page .recipe-notes summary").click()
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.locator("#recipe-page-card .recipe-notes textarea").fill("Later note")
+    assert _override(factory, "Sc0001")["caption"] == "My version\nWith more"
+    assert _override(factory, "Sc0001")["notes"] == "Later note"
+
+
+def test_refresh_updates_the_original_and_keeps_the_edit_until_the_field_is_cleared(page, root, factory, monkeypatch):
+    _store_captioned(factory, CAPTION)
+    _profile_with_caption(monkeypatch, NEW_CAPTION)
+    save_recipe_state(factory, {"overrides": {"Sc0001": {"id": "Sc0001", "caption": "My edit"}}, "custom": []}, 0)
+    _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    _open_card(page, "Cake")
+    with page.expect_navigation():
+        page.locator("#reimport-source").click()
+    assert _stored_caption(factory, "Sc0001") == NEW_CAPTION
+    assert _override(factory, "Sc0001")["caption"] == "My edit"
+
+    _open_card(page, "Cake")
+    expect(page.locator("#recipe-caption")).to_have_value("My edit")
+    page.locator("#recipe-caption").fill("")
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.get_by_role("button", name="Save", exact=True).click()
+    _wait_for_dialog_closed(page)
+    assert "caption" not in _override(factory, "Sc0001")
+
+    page.goto(f"{BASE}/index.html")
+    _open_card(page, "Cake")
+    expect(page.locator("#recipe-caption")).to_have_value(NEW_CAPTION)
+
+
+def test_a_caption_over_the_limit_is_refused_before_any_request(page, root, factory):
+    _store_captioned(factory, CAPTION)
+    save_recipe_state(factory, {"overrides": {}, "custom": []}, 0)
+    served = _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    _open_card(page, "Cake")
+    too_long = "a" * 10_001
+    page.locator("#recipe-caption").fill(too_long)
+    saves = served.saves
+    page.get_by_role("button", name="Save", exact=True).click()
+
+    expect(page.locator("#save-status")).to_have_text(TEXT.text("caption_too_long").replace("{limit}", "10000"))
+    _settle(page)
+    assert served.saves == saves
+    assert served.imports == []
+    assert page.locator("#recipe-caption").input_value() == too_long
+    assert page.evaluate("document.getElementById('recipe-dialog').open") is True
+
+
+def test_adding_a_post_by_link_fills_the_blank_title_and_shows_the_original_caption(page, root, factory, monkeypatch):
+    _store_posts(factory, range(2, 108))
+    _profile_with_caption(monkeypatch, CAPTION)
+    save_recipe_state(factory, {"overrides": {}, "custom": []}, 0)
+    served = _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    page.locator("#add-recipe").click()
+    page.locator("#source-url").fill(TOP)
+    expect(page.locator("#recipe-title")).to_have_value("First line")
+    loads = served.loads
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.get_by_role("button", name="Save", exact=True).click()
+    _wait_for_dialog_closed(page)
+
+    assert "caption" not in _override(factory, "Sc0001")
+    _open_popup(page, "First line")
+    expect(page.locator("#recipe-caption")).to_have_value(CAPTION_LF)
+    assert served.loads == loads
+
+
+@pytest.mark.parametrize("path", ["refresh", "save"])
+@pytest.mark.parametrize("case, manual_caption, typed, imported_edit, expected", [
+    ("typed-text-is-kept", "", "Typed text", None, "Typed text"),
+    ("same-as-instagram-stores-no-edit", CAPTION, None, None, None),
+    ("imported-edit-is-kept", "", None, "Imported edit", "Imported edit"),
+    ("both-texts-are-kept", "", "Typed text", "Imported edit", "Imported edit\n\nTyped text"),
+    ("manual-original-is-carried-over", "Manual text", None, None, "Manual text"),
+])
+def test_replacing_a_manual_recipe_with_an_import_keeps_the_text_shown(
+        page, root, factory, monkeypatch, path, case, manual_caption, typed, imported_edit, expected):
+    _store_posts(factory, range(2, 108))
+    _profile_with_caption(monkeypatch, CAPTION)
+    _add_manual(factory, "m1", "Pancakes")
+    with session_scope(factory) as session:
+        session.get(Recipe, "m1").caption = manual_caption
+    overrides = {"m1": {"id": "m1", "sourceUrl": TOP, "title": "Pancakes"}}
+    if path == "refresh" and typed:
+        overrides["m1"]["caption"] = typed  # Refresh discards unsaved typing, so the text is saved first.
+    if imported_edit:
+        overrides["Sc0001"] = {"id": "Sc0001", "caption": imported_edit}
+    save_recipe_state(factory, {"overrides": overrides, "custom": [], "order": ["Sc0002", "m1"]}, 0)
+    _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    _open_card(page, "Pancakes")
+    if path == "refresh":
+        with page.expect_navigation():
+            page.locator("#reimport-source").click()
+    else:
+        if typed and not overrides["m1"].get("caption"):
+            page.locator("#recipe-caption").fill(typed)
+        with page.expect_navigation():
+            page.get_by_role("button", name="Save", exact=True).click()
+
+    with factory() as session:
+        assert session.get(Recipe, "m1") is None
+    overrides = load_recipe_state(factory)["state"]["overrides"]
+    assert "m1" not in overrides
+    if expected is None:
+        assert "caption" not in overrides["Sc0001"], case
+    else:
+        assert overrides["Sc0001"]["caption"] == expected, case
+
+
+def test_a_note_saved_on_the_notes_page_keeps_the_caption_edit(page, root, factory):
+    _store_captioned(factory, CAPTION)
+    save_recipe_state(factory, {"overrides": {"Sc0001": {"id": "Sc0001", "caption": "My edit"}}, "custom": []}, 0)
+    served = _serve(page, root, factory)
+    page.route(f"{BASE}/notes.html*", lambda route: route.fulfill(
+        content_type="text/html", body=render_notes_html(load_recipes(factory, reverse=True), "favicon.svg")))
+    page.goto(f"{BASE}/notes.html?id=Sc0001")
+
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.locator("#notes-grid textarea").fill("A note")
+    assert served.saves == 1
+    assert _override(factory, "Sc0001")["caption"] == "My edit"
+    assert _override(factory, "Sc0001")["notes"] == "A note"
 
 
 def _prerequisite_state(prerequisite: str) -> dict:
@@ -1227,3 +1434,343 @@ def test_the_refreshed_recipes_own_editor_reloads_at_once_when_the_back_arrives(
     assert served.loads == loads + 1
     assert page.url == f"{BASE}/index.html"
     _assert_imported_in_place(load_recipe_state(factory)["state"], "Sc0001", "m1", ["Sc0002", "Sc0001"])
+
+
+def _setup_replacement(factory, monkeypatch, *, manual_edit: str | None = None, imported_edit: str | None = None) -> None:
+    """A manual Pancakes recipe that a refresh or save replaces with the profile's post Sc0001."""
+
+    _store_posts(factory, range(2, 108))
+    _profile_with_caption(monkeypatch, CAPTION)
+    _add_manual(factory, "m1", "Pancakes")
+    set_rating(factory, "m1", "up")
+    overrides = {"m1": {"id": "m1", "sourceUrl": TOP, "title": "Pancakes", "notes": "my notes"}}
+    if manual_edit is not None:
+        overrides["m1"]["caption"] = manual_edit
+    if imported_edit is not None:
+        overrides["Sc0001"] = {"id": "Sc0001", "caption": imported_edit}
+    save_recipe_state(factory, {"overrides": overrides, "custom": [], "order": ["Sc0002", "m1"]}, 0)
+
+
+def _start_replacement(page, path: str) -> None:
+    """Refresh the manual recipe, or save its editor, which also replaces it."""
+
+    if path == "refresh":
+        page.locator("#reimport-source").click()
+    else:
+        page.get_by_role("button", name="Save", exact=True).click()
+
+
+def _fail_next_save(page, mode: str, factory, root) -> None:
+    """Make the next recipe-state save fail: a stale revision, a lost connection, or a lost reply."""
+
+    handler_type = server.make_handler(root, factory)
+
+    def once(route) -> None:
+        if route.request.method != "PUT":
+            route.fallback()
+            return
+        page.unroute(f"{BASE}/api/recipe-state", once)
+        body = route.request.post_data_buffer or b""
+        if mode == "conflict":
+            # Another tab saved first, so the server refuses this save for its old revision.
+            current = load_recipe_state(factory)
+            save_recipe_state(factory, current["state"], current["revision"])
+            status, payload = _dispatch(handler_type, "PUT", "/api/recipe-state", body)
+            route.fulfill(status=status, json=payload)
+        elif mode == "lost-connection":
+            route.abort()
+        else:
+            # The server saves the change, but the page never hears about it.
+            _dispatch(handler_type, "PUT", "/api/recipe-state", body)
+            route.abort()
+
+    page.route(f"{BASE}/api/recipe-state", once)
+
+
+def _replaced_by_post(factory) -> bool:
+    with factory() as session:
+        return session.get(Recipe, "m1") is None
+
+
+@pytest.mark.parametrize("path", ["refresh", "save"])
+@pytest.mark.parametrize("mode", ["conflict", "lost-connection", "lost-reply"])
+def test_a_failed_replacement_keeps_the_manual_recipe_and_a_retry_completes_it(page, root, factory, monkeypatch, path, mode):
+    _setup_replacement(factory, monkeypatch)
+    served = _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+    _open_card(page, "Pancakes")
+    _fail_next_save(page, mode, factory, root)
+    loads = served.loads
+
+    _start_replacement(page, path)
+
+    message = TEXT.text("recipes_conflict") if mode == "conflict" else TEXT.text("recipes_save_failed")
+    expect(page.locator("#save-status")).to_have_text(message)
+    _settle(page)
+    assert served.loads == loads  # No reload: the message is what the user sees.
+    expect(page.locator("#recipe-grid .card", has_text="Pancakes")).to_have_count(1)  # Still on screen, before any reload.
+    expect(page.locator("#recipe-title")).to_be_enabled()
+    assert _replaced_by_post(factory) == (mode == "lost-reply")
+
+    page.goto(f"{BASE}/index.html")
+    if mode == "lost-reply":
+        # The replacement was saved, so the one card left is the imported recipe, now with the manual one's title.
+        expect(page.locator("#recipe-grid .card", has_text="Pancakes")).to_have_count(1)
+        assert get_rating(factory, "Sc0001") == "up"
+        return
+    expect(page.locator("#recipe-grid .card", has_text="Pancakes")).to_have_count(1)
+    _open_card(page, "Pancakes")
+    with page.expect_event("load"):
+        page.get_by_role("button", name="Save", exact=True).click()
+
+    assert _replaced_by_post(factory)
+    assert get_rating(factory, "Sc0001") == "up"
+    assert "m1" not in load_recipe_state(factory)["state"]["overrides"]
+
+
+@pytest.mark.parametrize("path", ["refresh", "save"])
+def test_a_tab_closed_while_the_replacement_is_saving_leaves_both_and_a_retry_leaves_one(page, root, factory, monkeypatch, path):
+    _setup_replacement(factory, monkeypatch)
+    served = _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+    _open_card(page, "Pancakes")
+    served.hold_saves = True
+    _start_replacement(page, path)
+    _wait_for_saves(page, served)
+
+    # The post is imported, but the replacement save never reaches the server.
+    page.goto(f"{BASE}/index.html")
+    with factory() as session:
+        assert session.get(Recipe, "m1") is not None
+        assert session.get(Recipe, "Sc0001") is not None
+
+    served.hold_saves = False
+    _open_card(page, "Pancakes")
+    with page.expect_event("load"):
+        page.get_by_role("button", name="Save", exact=True).click()
+
+    assert _replaced_by_post(factory)
+    expect(page.locator("#recipe-grid .card", has_text="Pancakes")).to_have_count(1)
+
+
+@pytest.mark.parametrize("path", ["refresh", "save"])
+def test_a_failure_after_the_editor_was_closed_shows_on_the_page(page, root, factory, monkeypatch, path):
+    _setup_replacement(factory, monkeypatch)
+    served = _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+    _open_card(page, "Pancakes")
+    served.hold_saves = True
+    _start_replacement(page, path)
+    _wait_for_saves(page, served)
+    page.locator("#cancel-recipe").click()
+    loads = served.loads
+
+    # Another tab saves first, so the held save is refused.
+    current = load_recipe_state(factory)
+    save_recipe_state(factory, current["state"], current["revision"])
+    served.hold_saves = False
+    served.release_saves()
+
+    expect(page.get_by_text(TEXT.text("recipes_conflict"))).to_be_visible()
+    _settle(page)
+    assert served.loads == loads
+    assert not _replaced_by_post(factory)
+
+
+@pytest.mark.parametrize("path", ["refresh", "save"])
+def test_another_recipe_opened_while_saving_keeps_its_text_and_the_reload_waits(page, root, factory, monkeypatch, path):
+    _setup_replacement(factory, monkeypatch)
+    _add_manual(factory, "m2", "Waffles")
+    served = _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+    _open_card(page, "Pancakes")
+    served.hold_saves = True
+    _start_replacement(page, path)
+    _wait_for_saves(page, served)
+    page.locator("#cancel-recipe").click()
+    _open_popup(page, "Waffles")
+    loads = served.loads
+
+    served.release_saves()
+    expect(page.locator("#recipe-page .recipe-notes summary")).to_be_visible()
+    _settle(page)
+    assert _replaced_by_post(factory)
+    assert served.loads == loads  # The reload waits until the other recipe is closed.
+
+    served.hold_saves = False
+    page.locator("#recipe-page .recipe-notes summary").click()
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.locator("#recipe-page-card .recipe-notes textarea").fill("Typed for waffles")
+    with page.expect_event("load"):
+        page.locator("#close-recipe-page").click()
+    assert served.loads > loads
+    assert _override(factory, "m2")["notes"] == "Typed for waffles"
+
+
+def test_a_note_typed_during_the_import_of_a_save_is_kept(page, root, factory, monkeypatch):
+    _setup_replacement(factory, monkeypatch)
+    served = _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+    _open_popup(page, "Pancakes")
+    served.hold = True
+    page.get_by_role("button", name="Save", exact=True).click()
+    _wait_for_held(page, served)
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.locator("#recipe-page-card .recipe-notes textarea").fill("Typed during import")
+
+    with page.expect_event("load"):
+        served.release()
+
+    assert _replaced_by_post(factory)
+    assert _override(factory, "Sc0001")["notes"] == "Typed during import"
+
+
+def test_a_lost_import_on_save_saves_the_edit_and_keeps_the_manual_recipe(page, root, factory, monkeypatch):
+    _setup_replacement(factory, monkeypatch)
+    served = _serve(page, root, factory)
+    page.route(f"{BASE}/api/import-instagram-url", lambda route: route.abort())
+    page.goto(f"{BASE}/index.html")
+    _open_card(page, "Pancakes")
+    page.locator("#recipe-caption").fill("My edit")
+
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.get_by_role("button", name="Save", exact=True).click()
+    _wait_for_dialog_closed(page)
+
+    assert not _replaced_by_post(factory)
+    assert _override(factory, "m1")["caption"] == "My edit"
+    assert served.saves == 1
+
+
+@pytest.mark.parametrize("path", ["refresh", "save"])
+def test_a_joined_caption_over_the_limit_sends_nothing_and_a_shorter_one_saves(page, root, factory, monkeypatch, path):
+    long_edit = "B" * 6000
+    _setup_replacement(factory, monkeypatch, manual_edit=long_edit if path == "refresh" else None,
+                       imported_edit="A" * 6000)
+    served = _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+    _open_card(page, "Pancakes")
+    if path == "save":
+        page.locator("#recipe-caption").fill(long_edit)
+
+    _start_replacement(page, path)
+
+    expect(page.locator("#save-status")).to_have_text(TEXT.text("caption_joined_too_long").replace("{limit}", "10000"))
+    _settle(page)
+    assert served.imports == []
+    assert served.saves == 0
+    assert _replaced_by_post(factory) is False
+
+    page.locator("#recipe-caption").fill("short")
+    with page.expect_event("load"):
+        page.get_by_role("button", name="Save", exact=True).click()
+
+    assert _replaced_by_post(factory)
+    assert _stored_caption(factory, "Sc0001") == CAPTION
+    assert _override(factory, "Sc0001")["caption"] == "A" * 6000 + "\n\nshort"
+
+
+def test_restoring_the_original_caption_text_stores_no_edit(page, root, factory):
+    _store_captioned(factory, CAPTION)
+    save_recipe_state(factory, {"overrides": {}, "custom": []}, 0)
+    _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    _open_card(page, "Cake")
+    page.locator("#recipe-caption").fill("My edit")
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.get_by_role("button", name="Save", exact=True).click()
+    _wait_for_dialog_closed(page)
+    assert _override(factory, "Sc0001")["caption"] == "My edit"
+
+    _open_card(page, "Cake")
+    page.locator("#recipe-caption").fill(CAPTION_LF)
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.get_by_role("button", name="Save", exact=True).click()
+    _wait_for_dialog_closed(page)
+    assert "caption" not in _override(factory, "Sc0001")
+
+
+def test_adding_a_post_by_link_keeps_the_edit_the_post_already_has(page, root, factory, monkeypatch):
+    _store_posts(factory, range(2, 108))
+    _profile_with_caption(monkeypatch, CAPTION)
+    save_recipe_state(factory, {"overrides": {"Sc0001": {"id": "Sc0001", "caption": "My edit"}}, "custom": []}, 0)
+    _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    page.locator("#add-recipe").click()
+    page.locator("#recipe-title").fill("Cake")
+    page.locator("#source-url").fill(TOP)
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.get_by_role("button", name="Save", exact=True).click()
+    _wait_for_dialog_closed(page)
+
+    assert _override(factory, "Sc0001")["caption"] == "My edit"
+
+
+def test_a_lookup_that_finishes_after_its_editor_closed_changes_nothing_in_the_next_one(page, root, factory, monkeypatch):
+    _store_posts(factory, range(2, 108))
+    _profile_with_caption(monkeypatch, CAPTION)
+    _add_manual(factory, "z1", "Zebra")
+    with session_scope(factory) as session:
+        session.get(Recipe, "z1").caption = "Other caption"
+    save_recipe_state(factory, {"overrides": {}, "custom": []}, 0)
+    served = _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    page.locator("#add-recipe").click()
+    served.hold = True
+    page.locator("#source-url").fill(TOP)
+    _wait_for_held(page, served)
+    page.locator("#cancel-recipe").click()
+    _open_card(page, "Zebra")
+    served.release()
+    _settle(page)
+
+    expect(page.locator("#recipe-title")).to_have_value("Zebra")
+    expect(page.locator("#recipe-caption")).to_have_value("Other caption")
+
+
+def test_a_caption_with_unusual_characters_is_unchanged_after_an_untouched_save(page, root, factory):
+    nasty = "\n  lead\r\nmid\rlone CR\u200f\u2067 bidi \U0001F468\u200d\U0001F373 emoji  \u2028 sep </script><!-- x  \n\n"
+    _store_captioned(factory, nasty)
+    save_recipe_state(factory, {"overrides": {}, "custom": []}, 0)
+    _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    _open_card(page, "Cake")
+    page.locator("#recipe-title").fill("Renamed")
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.get_by_role("button", name="Save", exact=True).click()
+    _wait_for_dialog_closed(page)
+
+    assert "caption" not in _override(factory, "Sc0001")
+    assert _stored_caption(factory, "Sc0001") == nasty
+
+
+def test_texts_that_differ_only_in_line_breaks_are_joined_once(page, root, factory, monkeypatch):
+    _setup_replacement(factory, monkeypatch, manual_edit="A\nB", imported_edit="A\r\nB")
+    _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    _open_card(page, "Pancakes")
+    with page.expect_event("load"):
+        page.locator("#reimport-source").click()
+
+    assert _override(factory, "Sc0001")["caption"] == "A\r\nB"
+
+
+def test_an_id_named_like_a_javascript_property_has_no_original_caption(page, root, factory):
+    _add_manual(factory, "constructor", "Ctor")
+    save_recipe_state(factory, {"overrides": {}, "custom": []}, 0)
+    _serve(page, root, factory)
+    page.goto(f"{BASE}/index.html")
+
+    _open_card(page, "Ctor")
+    expect(page.locator("#recipe-caption")).to_have_value("")
+    page.locator("#recipe-title").fill("Ctor renamed")
+    with page.expect_response(lambda response: response.request.method == "PUT" and "recipe-state" in response.url):
+        page.get_by_role("button", name="Save", exact=True).click()
+    _wait_for_dialog_closed(page)
+
+    assert "caption" not in _override(factory, "constructor")

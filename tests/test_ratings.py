@@ -46,7 +46,7 @@ def factory() -> sessionmaker[Session]:
     session_factory = sessionmaker(bind=engine, expire_on_commit=False)
     with session_scope(session_factory) as session:
         session.add(_recipe("r1"))
-        session.add(_recipe("r2"))
+        session.add(_recipe("r2", added_via="instagram"))
     return session_factory
 
 
@@ -113,7 +113,8 @@ def test_replace_manual_with_import_moves_rating(factory):
     """Replacing a manual recipe moves its rating to the imported recipe."""
     set_rating(factory, "r1", "down")
 
-    replace_manual_with_import(factory, "r1", "r2")
+    with session_scope(factory) as session:
+        replace_manual_with_import(session, "r1", "r2")
 
     assert all_ratings(factory) == {"r2": "down"}
     with session_scope(factory) as session:
@@ -125,7 +126,8 @@ def test_replace_manual_with_import_keeps_target_rating(factory):
     set_rating(factory, "r1", "down")
     set_rating(factory, "r2", "up")
 
-    replace_manual_with_import(factory, "r1", "r2")
+    with session_scope(factory) as session:
+        replace_manual_with_import(session, "r1", "r2")
 
     assert all_ratings(factory) == {"r2": "up"}
 
