@@ -2,5 +2,19 @@
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
     "local>lioramilbaum/renovate-config"
+  ],
+  "packageRules": [
+    {
+      "description": "Offer PostgreSQL minor updates even when a new major version exists.",
+      "matchPackageNames": ["postgres"],
+      "separateMajorMinor": true
+    },
+    {
+      "description": "Keep PostgreSQL major versions out of the grouped PR: the data folder must be migrated by hand.",
+      "matchPackageNames": ["postgres"],
+      "matchUpdateTypes": ["major"],
+      "groupName": "PostgreSQL major version",
+      "groupSlug": "postgres"
+    }
   ]
 }
