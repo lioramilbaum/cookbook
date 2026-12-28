@@ -31,7 +31,7 @@ jobs:
           cache: false
 
       - name: Install dependencies
-        run: uv sync --frozen
+        run: uv sync --locked
 
       - name: Install Chromium
         run: uv run --frozen playwright install --with-deps --only-shell chromium
