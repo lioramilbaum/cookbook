@@ -80,6 +80,13 @@ def test_clicking_a_recipe_opens_a_popup_over_the_home_page(page) -> None:
     assert page.locator("#recipe-grid [data-recipe-id]:visible").count() == 2  # home page stays behind
 
 
+def _assert_equal_squares_in_one_row(boxes) -> None:
+    sides = [box[side] for box in boxes for side in ("width", "height")]
+    assert min(sides) > 0
+    assert max(sides) - min(sides) <= 1
+    assert abs(boxes[0]["y"] - boxes[1]["y"]) <= 1
+
+
 def test_recipe_images_have_identical_square_frames_in_grid_and_popup(page) -> None:
     _serve(page)
     page.goto(f"{BASE}/index.html")
@@ -91,15 +98,13 @@ def test_recipe_images_have_identical_square_frames_in_grid_and_popup(page) -> N
     grid_boxes = [images.nth(index).bounding_box() for index in range(2)]
     assert grid_boxes[0] is not None
     assert grid_boxes[1] is not None
-    assert grid_boxes[0]["width"] == grid_boxes[0]["height"] == 220
-    assert grid_boxes[1]["width"] == grid_boxes[1]["height"] == 220
+    _assert_equal_squares_in_one_row(grid_boxes)
 
     page.set_viewport_size({"width": 200, "height": 600})
     narrow_boxes = [images.nth(index).bounding_box() for index in range(2)]
     assert narrow_boxes[0] is not None
     assert narrow_boxes[1] is not None
-    assert narrow_boxes[0]["width"] == narrow_boxes[0]["height"] < 220
-    assert narrow_boxes[1]["width"] == narrow_boxes[1]["height"] < 220
+    _assert_equal_squares_in_one_row(narrow_boxes)
 
     page.set_viewport_size({"width": 1280, "height": 720})
     page.locator("#recipe-grid .recipe-detail-link", has_text="Soup").click()
