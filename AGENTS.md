@@ -33,6 +33,12 @@ Use `uv run playwright install chromium` before running the browser UI tests for
 first time. Run pending local database migrations with
 `uv run alembic -c pyproject.toml upgrade head`.
 
+`mise.toml` pins the `uv` version. Using [mise](https://mise.jdx.dev) is optional:
+`mise install` installs that version, and any other `uv` installation works too.
+
+CI runs the full test suite on every pull request. It sets `COOKBOOK_REQUIRE_BROWSER=1`,
+so browser tests fail instead of being skipped when Chromium cannot start.
+
 ## Implementation conventions
 
 - Keep modules typed using modern Python annotations and retain
