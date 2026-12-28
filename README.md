@@ -69,6 +69,13 @@ Measurements from one live run. They are not Meta's documented limits.
 - Import by URL saves only that one post. It still searches the profile page by page.
 - Meta does not document the allowance per endpoint. It was only observed.
 
+## Browsing recipes
+
+The home page shows the recipes as a grid of square photos, three in a row. Click a photo to
+open its recipe. The title and rating appear over the photo when you hover over it or reach it
+with the keyboard; on touch screens they are always shown. A recipe without a photo shows its
+title instead.
+
 ## Recipes I made
 
 Track which recipes you have prepared. Click **הכנתי היום** (Made today) in a
@@ -82,7 +89,8 @@ selection is not saved; it resets to "All" when you reload the page.
 ## Rating recipes
 
 Give a recipe a thumbs up or down from its popup on the hosted cookbook. Clicking the
-active thumb again clears the rating. A small thumb icon appears on each card to show its rating.
+active thumb again clears the rating. A small thumb icon appears with the title on the recipe's
+tile to show its rating.
 
 ## Interface language
 

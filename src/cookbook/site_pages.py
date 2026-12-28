@@ -417,7 +417,6 @@ def render_html(
       .grid .recipe-instructions,
       .grid .recipe-notes,
       .grid .edit-recipe {{ display: none; }}
-      .grid .card-header {{ margin-bottom: 12px; }}
       .card-image {{ width: min(220px, 100%); aspect-ratio: 1 / 1; }}
       .card-image:empty {{ display: none; }}
       .card-image a {{ display: block; width: 100%; height: 100%; }}
@@ -485,10 +484,6 @@ def render_html(
       .recipe-prerequisite select:focus {{ outline: 3px solid rgb(141 183 255 / 35%); border-color: #8db7ff; }}
       .prerequisite-link {{ flex: none; color: #8db7ff; }}
       @media (max-width: 480px) {{ .card-meta {{ width: auto; grid-template-columns: 1fr; gap: 4px; }} .meta-label:not(:first-child) {{ margin-top: 5px; }} .recipe-prerequisite {{ flex-wrap: wrap; white-space: normal; }} .recipe-prerequisite select {{ flex-basis: 100%; }} }}
-      .grid {{
-        display: grid;
-        gap: 16px;
-      }}
       .card {{
         background: #171a21;
         border: 1px solid #2a2f3a;
@@ -499,6 +494,24 @@ def render_html(
         margin: 0;
         font-size: 1.2rem;
         line-height: 1.25;
+      }}
+      .grid {{ display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 3px; }}
+      .grid > p {{ grid-column: 1 / -1; }}
+      /* No display here: filtering relies on the hidden attribute. */
+      .grid .card {{ position: relative; aspect-ratio: 1 / 1; min-width: 0; overflow: hidden; padding: 0; border: 0; border-radius: 0; }}
+      .grid .card-image {{ width: 100%; }}
+      .grid .card-image img {{ border-radius: 0; }}
+      .grid .card-header {{ position: absolute; inset: 0; display: flex; align-items: flex-end; gap: 6px; margin: 0; padding: 8px; background: linear-gradient(to top, rgb(0 0 0 / 80%) 40%, transparent 75%); }}
+      .grid .card-title {{ flex: 1; min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; font-size: clamp(.75rem, 2.4vw, 1rem); }}
+      /* The title link covers the whole tile, so .card-title and the link must stay unpositioned. */
+      .grid .recipe-detail-link::after {{ content: ""; position: absolute; inset: 0; }}
+      .grid .recipe-detail-link:focus-visible {{ outline: none; }}
+      .grid .recipe-detail-link:focus-visible::after {{ outline: 3px solid #8db7ff; outline-offset: -3px; }}
+      .grid .no-photo .card-header {{ flex-direction: column; align-items: stretch; justify-content: center; background: none; }}
+      .grid .no-photo .card-title {{ flex: none; text-align: center; -webkit-line-clamp: 4; }}
+      .grid .no-photo .rating-badge {{ align-self: center; }}
+      @media (hover: hover) and (not (any-pointer: coarse)) {{
+        .grid .card:not(.no-photo):not(:hover):not(:focus-within) .card-header {{ opacity: 0; }}
       }}
       button {{ border: 0; border-radius: 7px; padding: 9px 13px; background: #8db7ff; color: #101218; font: inherit; font-weight: 600; cursor: pointer; }}
       .edit-recipe {{ display: block; margin: 0 0 10px; margin-inline-end: auto; padding: 0; background: transparent; color: #8db7ff; font-weight: 400; text-decoration: underline; }}
@@ -878,8 +891,9 @@ def render_html(
         }};
         // Grid cards hide the prerequisite picker, so only the popup card lists every other recipe;
         // filling it on each grid card would build one option per pair of recipes.
-        const updateCard = (card, recipe, withPrerequisites = card.parentElement !== grid) => {{
-          card.querySelector(".recipe-detail-link").textContent = recipe.title;
+        // A grid card is a photo tile: its title link covers it, so the photo needs no link or name of its own.
+        const updateCard = (card, recipe, inPopup = card.parentElement !== grid) => {{
+          card.querySelector(".recipe-detail-link").textContent = recipe.title || (inPopup ? "" : {t.js('untitled_recipe')});
           const detailUrl = `index.html?recipe=${{encodeURIComponent(recipe.id)}}`;
           card.querySelector(".recipe-detail-link").href = detailUrl;
           card.querySelector(".recipe-detail-link").dataset.openRecipe = recipe.id;
@@ -923,7 +937,7 @@ def render_html(
           instructionsBox.querySelector("pre").textContent = instructions;
           const prerequisiteSelect = card.querySelector(".recipe-prerequisite select");
           prerequisiteSelect.replaceChildren(new Option({t.js('no_prerequisite')}, ""));
-          if (withPrerequisites) grid.querySelectorAll("[data-recipe-id]").forEach((candidateCard) => {{
+          if (inPopup) grid.querySelectorAll("[data-recipe-id]").forEach((candidateCard) => {{
             const candidate = recipeFromCard(candidateCard);
             if (candidate.id !== recipe.id) prerequisiteSelect.add(new Option(candidate.title, candidate.id));
           }});
@@ -938,17 +952,27 @@ def render_html(
           prerequisiteLink.dataset.openRecipe = prerequisiteSelect.value;
           const imageBox = card.querySelector(".card-image"); imageBox.replaceChildren();
           const imageUrl = safeLink(recipe.imageUrl);
+          card.classList.toggle("no-photo", !imageUrl);
           if (imageUrl) {{
-            const image = document.createElement("img"); image.src = imageUrl; image.alt = recipe.title; image.loading = "lazy";
-            const imageLink = document.createElement("a"); imageLink.href = detailUrl; imageLink.dataset.openRecipe = recipe.id; imageLink.setAttribute("aria-label", fmt({t.js('recipe_details')}, {{ title: recipe.title }})); imageLink.append(image); imageBox.append(imageLink);
+            const image = document.createElement("img"); image.loading = "lazy"; image.alt = inPopup ? recipe.title : ""; image.src = imageUrl;
+            if (inPopup) {{
+              const imageLink = document.createElement("a"); imageLink.href = detailUrl; imageLink.dataset.openRecipe = recipe.id; imageLink.setAttribute("aria-label", fmt({t.js('recipe_details')}, {{ title: recipe.title }})); imageLink.append(image); imageBox.append(imageLink);
+            }} else {{
+              // A photo that cannot load leaves the same titled tile as a recipe without one.
+              image.addEventListener("error", () => {{
+                if (image.parentElement !== imageBox) return; // A later update already replaced it.
+                image.remove(); card.classList.add("no-photo");
+              }});
+              imageBox.append(image);
+            }}
           }}
           card.dataset.recipe = JSON.stringify(recipe);
           renderRating(card, recipe.id);
         }};
-        const createCard = (recipe, withPrerequisites = false) => {{
+        const createCard = (recipe, inPopup = false) => {{
           const card = document.createElement("article"); card.className = "card"; card.dataset.recipeId = recipe.id; card.id = `recipe-${{encodeURIComponent(recipe.id)}}`;
           card.innerHTML = '{card_template}';
-          updateCard(card, recipe, withPrerequisites); return card;
+          updateCard(card, recipe, inPopup); return card;
         }};
         const recipeFromCard = (card) => JSON.parse(card.dataset.recipe);
         const gridCard = (id) => grid.querySelector(`[data-recipe-id="${{CSS.escape(id)}}"]`);
