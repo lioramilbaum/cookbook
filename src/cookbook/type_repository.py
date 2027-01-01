@@ -12,6 +12,8 @@ from .database import session_scope
 from .models import RecipeType
 
 MAX_NAME_LENGTH = 60
+# A name with any of these holds a link. The editor page checks the same list.
+LINK_MARKERS = ("http://", "https://", "www.")
 
 
 class TypeRecord(TypedDict):
@@ -26,11 +28,14 @@ class DuplicateType(ValueError):
 
 
 def clean_name(value: object) -> str:
-    """Return the trimmed name, or raise ValueError if it is not usable."""
+    """Return the trimmed name, or raise ValueError if it is blank, too long or contains a link."""
 
     if not isinstance(value, str) or not value.strip() or len(value.strip()) > MAX_NAME_LENGTH:
         raise ValueError("Invalid type name")
-    return value.strip()
+    name = value.strip()
+    if any(marker in name.lower() for marker in LINK_MARKERS):
+        raise ValueError("A type name cannot contain a link")
+    return name
 
 
 def _record(row: RecipeType) -> TypeRecord:

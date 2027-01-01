@@ -94,7 +94,7 @@ def test_repository_rejects_duplicates_and_bad_names(factory) -> None:
     other = create_type(factory, "מרק")
     with pytest.raises(DuplicateType):
         rename_type(factory, other["id"], "סלט")
-    for bad in ["", "   ", None, 5, "x" * 61]:
+    for bad in ["", "   ", None, 5, "x" * 61, "HTTPS://a.test", "WWW.a.test"]:
         with pytest.raises(ValueError):
             create_type(factory, bad)
 
@@ -140,3 +140,16 @@ def test_http_errors(api) -> None:
     assert api("PUT", "/api/recipe-types/999", {"name": "x"})[0] == 404
     assert api("DELETE", "/api/recipe-types")[0] == 405
     assert api("PUT", "/api/recipe-types", {"name": "x"})[0] == 405
+
+
+@pytest.mark.parametrize("name", ["לא ידועhttps://lizapanelim.com/%D7%A1", "http://a.test", "www.a.test"])
+def test_http_rejects_creating_a_type_with_a_link(api, name) -> None:
+    assert api("POST", "/api/recipe-types", {"name": name})[0] == 400
+    assert api("GET", "/api/recipe-types") == (200, [])
+
+
+@pytest.mark.parametrize("name", ["לא ידועhttps://lizapanelim.com/%D7%A1", "http://a.test", "www.a.test"])
+def test_http_rejects_renaming_a_type_to_a_link(api, name) -> None:
+    created = api("POST", "/api/recipe-types", {"name": "סלט"})[1]
+    assert api("PUT", f"/api/recipe-types/{created['id']}", {"name": name})[0] == 400
+    assert api("GET", "/api/recipe-types") == (200, [created])

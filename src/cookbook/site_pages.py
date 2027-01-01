@@ -11,6 +11,7 @@ from .i18n import DEFAULT_LOCALE, Translator
 from .import_reasons import REASONS
 from .models import Recipe
 from .recipe_state_repository import MAX_CAPTION_LENGTH
+from .type_repository import LINK_MARKERS
 
 # Stored as a recipe's type when none is chosen. It is data, not a UI string, so it
 # stays the same in every locale.
@@ -527,6 +528,7 @@ def render_html(
       .recipe-form label {{ display: grid; gap: 6px; color: #cbd1dc; }}
       .recipe-form input {{ box-sizing: border-box; width: 100%; border: 1px solid #3a414f; border-radius: 7px; padding: 10px 12px; background: #101218; color: #eceef3; font: inherit; }}
       .type-combobox {{ position: relative; }}
+      .type-error {{ margin: 6px 0 0; color: #ff9b9b; font-size: .9rem; }}
       .type-combobox ul {{ position: absolute; inset-inline: 0; top: 100%; z-index: 5; box-sizing: border-box; margin: 4px 0 0; padding: 4px; list-style: none; max-height: 220px; overflow-y: auto; border: 1px solid #3a414f; border-radius: 8px; background: #171a21; box-shadow: 0 8px 24px rgba(0, 0, 0, .45); }}
       .type-combobox li {{ padding: 8px 10px; border-radius: 6px; cursor: pointer; text-align: start; }}
       .type-combobox li:hover, .type-combobox li[aria-selected="true"] {{ background: #252b38; }}
@@ -620,6 +622,7 @@ def render_html(
             <input id="recipe-type" type="text" role="combobox" aria-expanded="false" aria-controls="recipe-type-list" aria-autocomplete="list" autocomplete="off" maxlength="60" dir="auto" placeholder="{t.html('recipe_type_placeholder')}" />
             <ul id="recipe-type-list" role="listbox" aria-label="{t.html('recipe_types')}" hidden></ul>
           </div>
+          <p class="type-error" id="type-error" role="alert" hidden></p>
         </div>
         <label>{t.html('recipe_link')} <input id="recipe-url" type="url" dir="ltr" placeholder="https://..." /></label>
         <label>{t.html('source_link')} <input id="source-url" type="url" dir="ltr" placeholder="https://..." /></label>
@@ -699,9 +702,21 @@ def render_html(
         let typeItems = [];
         let typeActive = -1;
         let typeFiltering = false;
+        const typeError = document.getElementById("type-error");
+        const typeLinkMarkers = {json.dumps(LINK_MARKERS)};
+        const typeHasLink = (name) => typeLinkMarkers.some((marker) => name.toLowerCase().includes(marker));
+        const showTypeError = (message) => {{ typeError.textContent = message; typeError.hidden = !message; }};
+        const refuseTypeLink = () => {{
+          typeInput.focus(); typeInput.select();
+          typeFiltering = false; // So the arrow keys open the whole list again.
+          closeTypeList(); // The list opens on focus and would cover the message.
+          // An earlier "saved" would contradict the message. Other texts, such as a running lookup's, stay.
+          if (saveStatus.textContent === {t.js('saved')}) saveStatus.textContent = "";
+          showTypeError({t.js('type_link_refused')});
+        }};
         const typeCanBeCreated = () => {{
           const value = typeInput.value.trim();
-          return !!value && !knownTypes("").some((type) => type.toLowerCase() === value.toLowerCase());
+          return !!value && !typeHasLink(value) && !knownTypes("").some((type) => type.toLowerCase() === value.toLowerCase());
         }};
         const closeTypeList = () => {{ typeList.hidden = true; typeInput.setAttribute("aria-expanded", "false"); typeActive = -1; }};
         const renderTypeList = () => {{
@@ -727,6 +742,8 @@ def render_html(
           if (typeof refreshTypeOptions === "function") refreshTypeOptions();
         }};
         const chooseType = async (name) => {{
+          if (typeHasLink(name)) {{ refuseTypeLink(); return; }}
+          showTypeError("");
           typeInput.value = name; typeFiltering = false; closeTypeList();
           await addTypeName(name);
           const id = idInput.value;
@@ -737,10 +754,28 @@ def render_html(
           save(saveStatus); updateCard(card, recipe);
         }};
         const openTypeList = () => {{ typeActive = -1; renderTypeList(); }};
-        typeInput.addEventListener("focus", () => {{ typeFiltering = false; openTypeList(); }});
-        typeInput.addEventListener("click", () => {{ if (typeList.hidden) {{ typeFiltering = false; openTypeList(); }} }});
-        typeInput.addEventListener("input", () => {{ typeFiltering = true; typeActive = -1; renderTypeList(); }});
+        // Typing or pasting replaces the current type. The mouse clears the selection made on focus, so the
+        // first click selects again; a second click can still place the caret.
+        let typeClickSelects = false;
+        typeInput.addEventListener("focus", () => {{ typeFiltering = false; openTypeList(); typeInput.select(); }});
+        typeInput.addEventListener("mousedown", () => {{ typeClickSelects = document.activeElement !== typeInput || typeList.hidden; }});
+        typeInput.addEventListener("click", () => {{
+          if (typeList.hidden) {{ typeFiltering = false; openTypeList(); }}
+          if (typeClickSelects && typeInput.selectionStart === typeInput.selectionEnd) typeInput.select();
+          typeClickSelects = false;
+        }});
+        typeInput.addEventListener("input", () => {{ showTypeError(""); typeFiltering = true; typeActive = -1; renderTypeList(); }});
         typeInput.addEventListener("blur", closeTypeList);
+        // maxlength cuts long text before the link check sees it, so a paste or drop that would lose its link is refused whole.
+        const refuseCutLink = (event, text, replaced) => {{
+          const room = typeInput.maxLength - (typeInput.value.length - replaced);
+          if (typeHasLink(text) && !typeHasLink(text.slice(0, room))) {{ event.preventDefault(); refuseTypeLink(); }}
+        }};
+        typeInput.addEventListener("paste", (event) => {{
+          refuseCutLink(event, event.clipboardData.getData("text"), typeInput.selectionEnd - typeInput.selectionStart);
+        }});
+        // A drop may replace the type or be added to it, so count on the least room. A link is refused on Save in any case.
+        typeInput.addEventListener("drop", (event) => refuseCutLink(event, event.dataTransfer.getData("text"), 0));
         typeInput.addEventListener("keydown", (event) => {{
           if (event.key === "ArrowDown" || event.key === "ArrowUp") {{
             event.preventDefault();
@@ -979,7 +1014,7 @@ def render_html(
         const openDialog = () => recipePage.open ? recipePage : dialog;
         const openEditor = (recipe, wasAddedManually, inline = false) => {{
           editorSession += 1; unlockEditor(); clearTimeout(instagramResolutionTimer); resolvedInstagram = null; instagramResolution = null;
-          form.reset(); idInput.value = recipe.id; titleInput.value = recipe.title || ""; typeInput.value = recipeType(recipe); closeTypeList(); recipeUrlInput.value = recipe.recipeUrl || "";
+          form.reset(); idInput.value = recipe.id; titleInput.value = recipe.title || ""; typeInput.value = recipeType(recipe); closeTypeList(); showTypeError(""); recipeUrlInput.value = recipe.recipeUrl || "";
           sourceUrlInput.value = recipe.sourceUrl || ""; imageUrlInput.value = recipe.imageUrl || "";
           ingredientsEditorBody.replaceChildren();
           const ingredients = normalizeIngredients(recipe.ingredients);
@@ -1401,6 +1436,8 @@ def render_html(
             captionInput.focus();
             return;
           }}
+          let type = typeInput.value.trim() || unknownType;
+          if (typeHasLink(type)) {{ refuseTypeLink(); return; }}
           const title = titleInput.value.trim();
           const recipeUrl = safeLink(recipeUrlInput.value.trim());
           const extraRecipeLinks = (previous.recipeUrls || [])
@@ -1412,6 +1449,10 @@ def render_html(
             : recipeUrl === previous.recipeUrl ? previous.recipeName || "" : recipeNameFromUrl(recipeUrl);
 
           if (instagramResolution) await instagramResolution;
+          // The type may have changed during the lookup, so it is read and checked again.
+          type = typeInput.value.trim() || unknownType;
+          if (typeHasLink(type)) {{ refuseTypeLink(); return; }}
+          showTypeError(""); // A refused paste leaves a valid type, and this Save goes ahead.
           const sourceUrl = safeLink(sourceUrlInput.value.trim());
           const resolvedData = resolvedInstagram?.url === sourceUrl ? resolvedInstagram.data : null;
           let recipeId = existingId || resolvedData?.id || "";
@@ -1452,7 +1493,7 @@ def render_html(
               [...row.querySelectorAll("input[data-field]")].map((input) => [input.dataset.field, input.value.trim()])
             )).filter((item) => item.name || item.varieties || item.amount),
             instructions: instructionsInput.value.trim(),
-            type: typeInput.value.trim() || unknownType,
+            type,
             prerequisiteId: previous.prerequisiteId || "",
             notes: previous.notes || "",
             source: resolvedData?.source || previous.source || "unknown",

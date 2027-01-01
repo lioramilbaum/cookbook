@@ -157,3 +157,7 @@ def test_caption_strings_have_no_latin_text_outside_placeholders() -> None:
     hebrew = LOCALES["he"].strings
     for key in ("caption", "caption_placeholder", "caption_too_long", "caption_joined_too_long"):
         assert not re.search("[A-Za-z]", re.sub(r"\{\w+\}", "", hebrew[key])), key
+
+
+def test_type_link_message_has_no_latin_text() -> None:
+    assert not re.search("[A-Za-z]", LOCALES["he"].strings["type_link_refused"])
