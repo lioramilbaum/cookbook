@@ -187,7 +187,7 @@ def test_not_recipe_api_hides_post_and_regenerates_report(tmp_path) -> None:
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     item = Recipe(
         id="database-recipe", image_url="",
-        caption="caption", timestamp_utc="2026-01-01T00:00:00+00:00", title="A recipe",
+        caption="caption", timestamp_utc="2026-01-01T00:00:00+00:00", title="Hidden recipe title",
     )
     item.post = Post(shortcode="database-recipe", url="https://example.com/recipe", typename="GraphImage", is_video=False)
     insert_missing_recipes(factory, [item])
@@ -204,7 +204,7 @@ def test_not_recipe_api_hides_post_and_regenerates_report(tmp_path) -> None:
     handler.path = "/api/recipes/database-recipe/not-recipe"
     handler.do_POST()
     assert responses.pop() == (200, {})
-    assert "A recipe" not in (tmp_path / "index.html").read_text()
+    assert "Hidden recipe title" not in (tmp_path / "index.html").read_text()
     engine.dispose()
 
 

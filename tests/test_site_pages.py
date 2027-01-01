@@ -308,7 +308,7 @@ class RenderHtmlTests(unittest.TestCase):
         self.assertNotIn('id="source-filter"', document)
         self.assertIn('searchForm.addEventListener("change", applySourceFilter)', document)
         self.assertIn('const unknownType = "לא ידוע"', document)
-        self.assertIn("type: typeInput.value.trim() || unknownType", document)
+        self.assertIn("let type = typeInput.value.trim() || unknownType;", document)
         self.assertIn('role="combobox"', document)
         self.assertNotIn('<select id="recipe-type"', document)
         self.assertIn("typeNames.push(name)", document)
